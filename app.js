@@ -357,7 +357,10 @@ function toast(msg, undo) {
   clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('show'), undo ? 6000 : 2600);
 }
 let modalSubmit = null;
+let closeT = null;
+const reduceMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 function openModal({ title, body, footer = '', onSubmit = null, wide = false }) {
+  clearTimeout(closeT); $('#modal').classList.remove('closing');
   $('#modalTitle').textContent = title;
   $('#modalBody').innerHTML = body;
   $('#modalFoot').innerHTML = footer;
@@ -367,19 +370,24 @@ function openModal({ title, body, footer = '', onSubmit = null, wide = false }) 
   const first = $('#modalBody input:not([type=checkbox]), #modalBody select, #modalBody textarea');
   if (first && matchMedia('(hover: hover) and (pointer: fine)').matches) setTimeout(() => first.focus(), 30);
 }
-function closeModal() { $('#modal').hidden = true; modalSubmit = null; $('#modalBody').innerHTML = ''; }
+function closeModal() {
+  const m = $('#modal'); modalSubmit = null;
+  if (m.hidden || m.classList.contains('closing')) return;
+  m.classList.add('closing');
+  closeT = setTimeout(() => { m.hidden = true; m.classList.remove('closing'); $('#modalBody').innerHTML = ''; }, reduceMotion() ? 0 : 220);
+}
 $('#modalForm').addEventListener('submit', e => {
   e.preventDefault();
   if (modalSubmit) { const keep = modalSubmit(new FormData(e.target), e.target); if (keep !== true) closeModal(); }
 });
 $('#modal').addEventListener('click', e => { if (e.target.id === 'modal' || e.target.closest('[data-close]')) closeModal(); });
-document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('#modal').hidden) closeModal(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('#modal').hidden && !$('#modal').classList.contains('closing')) closeModal(); });
 
 function ring(pct, size = 92, stroke = 9, label = '', sub = '') {
   const r = (size - stroke) / 2, c = 2 * Math.PI * r, p = clamp(pct, 0, 1);
   return `<div class="ring ${pct >= 1 ? 'done' : ''}" style="width:${size}px;height:${size}px">
     <svg width="${size}" height="${size}"><circle class="ring-track" cx="${size / 2}" cy="${size / 2}" r="${r}" fill="none" stroke-width="${stroke}"/>
-    <circle class="ring-fill" cx="${size / 2}" cy="${size / 2}" r="${r}" fill="none" stroke-width="${stroke}" stroke-linecap="round" stroke-dasharray="${c}" stroke-dashoffset="${c * (1 - p)}"/></svg>
+    <circle class="ring-fill" style="--c:${c}" cx="${size / 2}" cy="${size / 2}" r="${r}" fill="none" stroke-width="${stroke}" stroke-linecap="round" stroke-dasharray="${c}" stroke-dashoffset="${c * (1 - p)}"/></svg>
     <div class="ring-label"><strong>${label}</strong>${sub ? `<small>${sub}</small>` : ''}</div></div>`;
 }
 const bar = (pct, cls = '') => `<div class="bar ${cls} ${pct >= 1 ? 'done' : ''}"><i style="width:${clamp(pct, 0, 1) * 100}%"></i></div>`;
@@ -521,7 +529,32 @@ function render() {
   $('#bellBadge').hidden = !due;
   ({ home: renderHome, timer: renderTimer, pomo: renderPomo, log: renderLog, reviews: renderReviews, targets: renderTargets, progress: renderProgress, settings: renderSettings })[current]();
   renderSide();
+  if (current !== lastTab) { lastTab = current; playEnter($(`#tab-${current}`)); }
   tick();
+}
+let lastTab = null, enterT = null;
+const COUNT_FMT = { int: v => String(Math.round(v)), long: v => fmtLong(v), h: v => fmtH(v), hm: v => fmtHM(v) };
+function playEnter(sec) {
+  if (!sec || reduceMotion()) return;
+  sec.classList.remove('enter'); document.body.classList.remove('nav-enter');
+  void sec.offsetWidth; // restart CSS animations
+  sec.querySelectorAll('.card, .review-card, .seg, .mobile-cta, .summary-line').forEach((el, i) => el.style.setProperty('--d', `${Math.min(i, 9) * 55}ms`));
+  sec.classList.add('enter'); document.body.classList.add('nav-enter');
+  clearTimeout(enterT);
+  enterT = setTimeout(() => { sec.classList.remove('enter'); document.body.classList.remove('nav-enter'); }, 1800);
+  const ease = t => 1 - Math.pow(1 - t, 3);
+  sec.querySelectorAll('[data-count]').forEach(el => {
+    const to = +el.dataset.count, fmt = COUNT_FMT[el.dataset.fmt || 'int'], final = el.textContent, t0 = performance.now(), dur = 900;
+    if (!(to > 0)) return;
+    el.classList.add('counting');
+    const step = now => {
+      const p = Math.min(1, (now - t0) / dur);
+      if (!el.isConnected) return;
+      if (p < 1) { el.textContent = fmt(to * ease(p)); requestAnimationFrame(step); }
+      else { el.textContent = final; el.classList.remove('counting'); }
+    };
+    requestAnimationFrame(step);
+  });
 }
 function renderSide() {
   let html = '';
@@ -567,9 +600,10 @@ function dial(kind, center) {
   const C = 2 * Math.PI * DIAL_R, p = dialPct(kind), [kx, ky] = dialKnob(p);
   const ticks = Array.from({ length: 60 }, (_, i) => {
     const a = (i / 60) * 2 * Math.PI - Math.PI / 2, r = 94;
-    return `<circle class="tk ${i % 5 ? '' : 'major'}" cx="${(150 + r * Math.cos(a)).toFixed(1)}" cy="${(150 + r * Math.sin(a)).toFixed(1)}" r="${i % 5 ? 0.9 : 1.7}"/>`;
+    return `<circle class="tk ${i % 5 ? '' : 'major'}" style="--ti:${i}" cx="${(150 + r * Math.cos(a)).toFixed(1)}" cy="${(150 + r * Math.sin(a)).toFixed(1)}" r="${i % 5 ? 0.9 : 1.7}"/>`;
   }).join('');
-  return `<div class="dial" data-dial="${kind}"><svg viewBox="0 0 300 300" aria-hidden="true">
+  const running = kind === 'pomo' ? S.pomo.running : S.sw.running;
+  return `<div class="dial ${running ? 'running' : ''}" data-dial="${kind}"><svg viewBox="0 0 300 300" aria-hidden="true">
     <circle class="d-track" cx="150" cy="150" r="${DIAL_R}"/><circle class="d-disc" cx="150" cy="150" r="106"/>${ticks}
     <circle class="d-prog" cx="150" cy="150" r="${DIAL_R}" stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - p)}" transform="rotate(-90 150 150)"/>
     <circle class="d-knob" cx="${kx}" cy="${ky}" r="9"/></svg><div class="d-center">${center}</div></div>`;
@@ -632,7 +666,7 @@ function timelineHTML() {
   return `<div class="tl">
     <div class="tl-labels">${rows.map(r => `<span>${dayName(r.k)}</span>`).join('')}</div>
     <div class="tl-plot">${ticks.map(h => `<i class="tl-grid" style="left:${x(h)}%"></i>`).join('')}
-      ${rows.map(r => `<div class="tl-track" data-tip-day="${r.k}">${r.items.map(i => `<i class="tl-bar ${i.live ? 'live' : ''}" style="left:${x(i.a)}%;width:${Math.max(0.5, x(i.b) - x(i.a))}%;--c:${i.c}" title="${esc(i.tip)}"><b></b></i>`).join('')}</div>`).join('')}
+      ${rows.map((r, ri) => `<div class="tl-track" data-tip-day="${r.k}">${r.items.map((i, ii) => `<i class="tl-bar ${i.live ? 'live' : ''}" style="--i:${ri * 3 + ii};left:${x(i.a)}%;width:${Math.max(0.5, x(i.b) - x(i.a))}%;--c:${i.c}" title="${esc(i.tip)}"><b></b></i>`).join('')}</div>`).join('')}
       ${ticks.map(h => `<span class="tl-tick" style="left:${x(h)}%">${lbl(h)}</span>`).join('')}
     </div></div>`;
 }
@@ -671,13 +705,13 @@ function renderHome() {
   $('#tab-home').innerHTML = `
   <div class="bento">
     <div class="card w-date">
-      <div class="wd-top"><span class="wd-num">${td.getDate()}</span><div><strong>${['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][td.getDay()]}</strong><small>${MON[td.getMonth()]} ${td.getFullYear()}</small></div></div>
+      <div class="wd-top"><span class="wd-num" data-count="${td.getDate()}">${td.getDate()}</span><div><strong>${['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][td.getDay()]}</strong><small>${MON[td.getMonth()]} ${td.getFullYear()}</small></div></div>
       <button class="wd-event" data-go="reviews" type="button"><strong>${due.length ? esc(due[0].topic) : 'Nothing to recall'}</strong><small>${due.length ? `Recall today${due.length > 1 ? `, +${due.length - 1} more` : ''}` : 'You are all caught up'}</small></button>
     </div>
 
     <div class="card w-total">
       <span class="w-label">Total time today</span>
-      <div class="w-big" data-live="today-long">${fmtLong(live)}</div>
+      <div class="w-big" data-live="today-long" data-count="${live}" data-fmt="long">${fmtLong(live)}</div>
       ${topToday.length ? `<div class="sj-list">${topToday.map(([n, v], i) => `<div class="sj"><span class="tile" style="--c:${SUBJ_COLORS[i]}">${esc(initial(n))}</span><div><strong>${esc(n)}</strong><small>${fmtHM(v)}</small></div></div>`).join('')}</div>`
         : `<p class="w-hint">Start the timer and your subjects show up here.</p>`}
       ${swOn ? `<button class="strip" data-go="timer" type="button">Open timer</button>` : `<button class="strip" data-act="sw-start-go" type="button">Start timer</button>`}
@@ -714,24 +748,24 @@ function renderHome() {
 
     <div class="card w-week">
       <div class="card-head"><div><div class="w-title">This week</div><div class="w-sub">${fmtH(thisWeek)}${wTarget ? ` of ${fmtH(wTarget, 0)}` : ''}</div></div><button class="link-btn" data-go="targets" type="button">Targets ${ic('right')}</button></div>
-      <div class="wk-pills">${Array.from({ length: 7 }, (_, i) => addDays(ws, i)).map(k => {
+      <div class="wk-pills">${Array.from({ length: 7 }, (_, i) => addDays(ws, i)).map((k, i) => {
         const v = k === t ? live : dayTotals(k).total;
-        return `<div class="wk-pill ${k === t ? 'today' : ''} ${k > t ? 'future' : ''}" data-tip-day="${k}"><i class="wk-fill" style="height:${clamp(v / goal, 0, 1) * 100}%"></i><span class="wk-dot ${v > 0 ? 'on' : ''}"></span><small>${DOW[parseD(k).getDay()].charAt(0)}</small><b>${parseD(k).getDate()}</b></div>`;
+        return `<div class="wk-pill ${k === t ? 'today' : ''} ${k > t ? 'future' : ''}" data-tip-day="${k}"><i class="wk-fill" style="--i:${i};height:${clamp(v / goal, 0, 1) * 100}%"></i><span class="wk-dot ${v > 0 ? 'on' : ''}"></span><small>${DOW[parseD(k).getDay()].charAt(0)}</small><b>${parseD(k).getDate()}</b></div>`;
       }).join('')}</div>
     </div>
 
     <div class="card w-split">
       <span class="w-label">Week by subject</span>
-      <div class="w-big">${fmtH(wkTotal)}</div>
+      <div class="w-big" data-count="${wkTotal}" data-fmt="h">${fmtH(wkTotal)}</div>
       ${segs.length ? `<div class="split-lbls">${segs.map(s => `<span style="flex:${s.v}">${Math.round((s.v / wkTotal) * 100) >= 8 ? Math.round((s.v / wkTotal) * 100) + '%' : ''}</span>`).join('')}</div>
-        <div class="split-bar">${segs.map(s => `<i style="flex:${s.v};background:${s.c}" title="${esc(s.n)}: ${fmtHM(s.v)}"></i>`).join('')}</div>
+        <div class="split-bar">${segs.map((s, i) => `<i style="--i:${i};flex:${s.v};background:${s.c}" title="${esc(s.n)}: ${fmtHM(s.v)}"></i>`).join('')}</div>
         <div class="legend-row mt-16">${segs.map(s => `<span><i class="sw" style="background:${s.c}"></i>${esc(s.n)} <span class="muted">${fmtHM(s.v)}</span></span>`).join('')}</div>`
         : `<p class="w-hint">${S.subjects.length ? 'No study logged this week yet.' : 'Add subjects to see where your week goes.'}</p>${S.subjects.length ? '' : `<button class="btn sm mt-16" data-act="add-subject" type="button">${ic('plus')}Add subject</button>`}`}
     </div>
 
     <div class="card black w-hours">
       <div class="row between"><span class="w-title">Today by hour</span><span class="w-sub">${bins[peak] >= 60 ? `Peak ${peakLbl(peak)}` : 'No timer yet'}</span></div>
-      <div class="hours">${hrs.map((v, i) => `<i class="${i + H0 === nowH ? 'now' : ''}" title="${peakLbl(i + H0)}: ${fmtHM(v)}"><b style="height:${clamp(v / maxBin, 0, 1) * 100}%"></b></i>`).join('')}</div>
+      <div class="hours">${hrs.map((v, i) => `<i style="--i:${i}" class="${i + H0 === nowH ? 'now' : ''}" title="${peakLbl(i + H0)}: ${fmtHM(v)}"><b style="height:${clamp(v / maxBin, 0, 1) * 100}%"></b></i>`).join('')}</div>
       <div class="hours-axis"><span>6 AM</span><span>12 PM</span><span>6 PM</span><span>12 AM</span></div>
     </div>
 
@@ -932,7 +966,7 @@ function renderReviews() {
   const notifState = !('Notification' in window) ? 'unsupported' : Notification.permission === 'granted' && S.settings.notify ? 'on' : Notification.permission === 'denied' ? 'blocked' : 'off';
   $('#tab-reviews').innerHTML = `
   <div class="row between">
-    <div class="summary-line"><div><b>${due.length}</b><span>due today</span></div><div><b>${week}</b><span>next 7 days</span></div><div><b>${mastered}</b><span>mastered</span></div></div>
+    <div class="summary-line"><div><b data-count="${due.length}">${due.length}</b><span>due today</span></div><div><b data-count="${week}">${week}</b><span>next 7 days</span></div><div><b data-count="${mastered}">${mastered}</b><span>mastered</span></div></div>
     <button class="btn ghost sm" data-act="add-review" type="button">${ic('plus')}Add topic</button>
   </div>
   <div class="grid g-split mt-24">
@@ -1099,10 +1133,10 @@ function renderProgress() {
   </div>
   <div class="ai-out mt-16" id="aiInsightOut" hidden></div>
   <div class="card mt-16"><div class="stats" style="--n:4">
-    <div><span class="lbl">Total</span><span class="val">${fmtHM(sum)}</span></div>
-    <div><span class="lbl">Daily average</span><span class="val">${fmtHM(sum / rangeDays)}</span></div>
-    <div><span class="lbl">Best day</span><span class="val">${fmtHM(best.total)}</span></div>
-    <div><span class="lbl">Goal reached</span><span class="val">${goalDays}<small> / ${rangeDays} days</small></span></div>
+    <div><span class="lbl">Total</span><span class="val" data-count="${sum}" data-fmt="hm">${fmtHM(sum)}</span></div>
+    <div><span class="lbl">Daily average</span><span class="val" data-count="${sum / rangeDays}" data-fmt="hm">${fmtHM(sum / rangeDays)}</span></div>
+    <div><span class="lbl">Best day</span><span class="val" data-count="${best.total}" data-fmt="hm">${fmtHM(best.total)}</span></div>
+    <div><span class="lbl">Goal reached</span><span class="val"><span data-count="${goalDays}">${goalDays}</span><small> / ${rangeDays} days</small></span></div>
   </div></div>
   <div class="card mt-16">
     <div class="card-head"><span class="card-title">Daily study time</span><button class="btn ghost sm" data-act="toggle-table" type="button">${showTable ? 'Chart' : 'Table'}</button></div>
@@ -1426,7 +1460,7 @@ function tick() {
   $$('[data-live="pomo"]').forEach(el => { el.textContent = pr; });
   $$('[data-live="today-big"]').forEach(el => { el.textContent = live; });
   const tl = todayLive();
-  $$('[data-live="today-long"]').forEach(el => { el.textContent = fmtLong(tl); });
+  $$('[data-live="today-long"]:not(.counting)').forEach(el => { el.textContent = fmtLong(tl); });
   $$('[data-live="today-hm"]').forEach(el => { el.textContent = fmtClock(tl); });
   updateDials();
   document.title = S.sw.running ? `${sw} Study timer` : S.pomo.running ? `${pr} ${phaseName(S.pomo.phase)}` : 'StudyLab';
