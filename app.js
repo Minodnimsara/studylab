@@ -38,7 +38,7 @@ const DEFAULT = () => ({
   v: 1,
   settings: {
     focus: 25, short: 5, long: 15, every: 4, autoBreak: true, autoFocus: false,
-    sound: true, notify: false, weekStart: 1, dailyGoal: 6,
+    sound: true, notify: false, weekStart: 1, dailyGoal: 6, bg: 'auto', alarmTone: 'chime', alarmRepeat: true, alarmVol: 80,
     intervals: [1, 3, 7, 14, 30, 60], reminderTime: '07:00',
     theme: 'light', name: '', geminiKey: '', geminiModel: 'gemini-2.5-flash',
   },
@@ -210,14 +210,15 @@ function pomoComplete(late = false) {
     pomoCountToday(); S.pomo.count++;
     const next = S.pomo.count % S.settings.every === 0 ? 'long' : 'short';
     pomoSetPhase(next, S.settings.autoBreak && !late, endTs);
-    notify('Focus session complete', `Time for a ${next === 'long' ? 'long' : 'short'} break (${pomoPhaseDur(next) / 60} min).`);
+    notify('Focus session complete', `Time for a ${next === 'long' ? 'long' : 'short'} break (${pomoPhaseDur(next) / 60} min).`, true);
     toast(`Focus session saved: ${fmtHM(pomoPhaseDur('focus'))}`);
+    startAlarm('done', 'Focus complete', S.pomo.running ? `Nice work. Your ${pomoPhaseDur(next) / 60} minute break has started.` : `Nice work. Time for a ${pomoPhaseDur(next) / 60} minute break.`, S.pomo.running ? '' : 'Start break');
   } else {
     pomoSetPhase('focus', S.settings.autoFocus && !late, endTs);
-    notify('Break is over', 'Ready for the next focus session?');
+    notify('Break is over', 'Ready for the next focus session?', true);
     toast('Break over');
+    startAlarm('break', 'Break is over', S.pomo.running ? 'Your next focus session has started.' : 'Ready for the next focus session?', S.pomo.running ? '' : 'Start focus');
   }
-  beep(was === 'focus' ? 'done' : 'break');
   save(); render();
 }
 function pomoSkip() {
@@ -258,10 +259,87 @@ function beep(kind = 'done') {
   } catch (e) { /* ignore */ }
 }
 function canNotify() { return 'Notification' in window && Notification.permission === 'granted' && S.settings.notify; }
-function notify(title, body) {
+function notify(title, body, sticky = false) {
   if (!canNotify()) return;
-  try { const n = new Notification(title, { body, icon: 'icon.svg', tag: title }); n.onclick = () => { window.focus(); n.close(); }; } catch (e) { /* ignore */ }
+  try { const n = new Notification(title, { body, icon: 'icon.svg', tag: title, requireInteraction: sticky }); n.onclick = () => { window.focus(); n.close(); stopAlarm(); }; } catch (e) { /* ignore */ }
 }
+
+/* ================= alarm: a soft chime that repeats until you stop it ================= */
+const ALARM_TONES = { chime: 'Chime', marimba: 'Marimba', digital: 'Digital' };
+let alarmT = null, alarmClock = null, alarmStart = 0, master = null, reverb = null;
+function audioOut() {
+  if (master) return master;
+  const comp = actx.createDynamicsCompressor(); comp.threshold.value = -14; comp.ratio.value = 4;
+  master = actx.createGain(); master.gain.value = .7; master.connect(comp).connect(actx.destination);
+  const len = Math.floor(actx.sampleRate * 2.4), buf = actx.createBuffer(2, len, actx.sampleRate);
+  for (let c = 0; c < 2; c++) { const d = buf.getChannelData(c); for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 3.2); }
+  reverb = actx.createConvolver(); reverb.buffer = buf;
+  const wet = actx.createGain(); wet.gain.value = .32; reverb.connect(wet).connect(master);
+  return master;
+}
+function bellNote(f, at, dur, vol, tone) {
+  const out = actx.createGain(), dest = audioOut();
+  const parts = tone === 'marimba' ? [[1, 1], [3.99, .22], [9.85, .05]] : tone === 'digital' ? [[1, 1]] : [[1, 1], [2.01, .4], [3.02, .18], [4.17, .1], [5.43, .05]];
+  parts.forEach(([m, a], k) => {
+    const o = actx.createOscillator(), g = actx.createGain();
+    o.type = tone === 'digital' ? 'square' : 'sine'; o.frequency.value = f * m;
+    const d = tone === 'digital' ? dur : dur / (1 + k * .9), peak = vol * a * (tone === 'digital' ? .2 : 1);
+    g.gain.setValueAtTime(0.0001, at);
+    g.gain.exponentialRampToValueAtTime(peak, at + (tone === 'marimba' ? .004 : .012));
+    if (tone === 'digital') { g.gain.setValueAtTime(peak, at + d - .015); g.gain.exponentialRampToValueAtTime(0.0001, at + d); }
+    else g.gain.exponentialRampToValueAtTime(0.0001, at + d);
+    o.connect(g).connect(out); o.start(at); o.stop(at + d + .05);
+  });
+  out.connect(dest); if (tone !== 'digital') out.connect(reverb);
+}
+const PHRASES = {
+  done: [[659.25, 0], [830.61, .17], [987.77, .34], [1318.51, .51], [987.77, .95], [1318.51, 1.12]],
+  break: [[987.77, 0], [783.99, .22], [659.25, .44], [739.99, .9], [587.33, 1.12]],
+};
+function playPhrase(kind, vol) {
+  try {
+    unlockAudio(); if (!actx) return;
+    const t = actx.currentTime + .05, tone = S.settings.alarmTone || 'chime';
+    if (tone === 'digital') { [0, .16, .56, .72].forEach(d => bellNote(kind === 'done' ? 1046.5 : 880, t + d, .1, vol, 'digital')); return; }
+    PHRASES[kind].forEach(([f, d]) => bellNote(f, t + d, tone === 'marimba' ? .9 : 2.4, vol, tone));
+  } catch (e) { /* no audio */ }
+}
+function alarmVol() { return clamp(S.settings.alarmVol ?? 80, 0, 100) / 100 * .34; }
+function startAlarm(kind, title, body, nextLabel) {
+  stopAlarm();
+  alarmStart = Date.now();
+  const repeat = S.settings.alarmRepeat !== false;
+  const ring = () => {
+    // starts gently and grows a little louder over the first 40 seconds
+    if (S.settings.sound) playPhrase(kind, alarmVol() * Math.min(1, .5 + (Date.now() - alarmStart) / 40000));
+    if (navigator.vibrate) try { navigator.vibrate([180, 120, 180]); } catch (e) { /* ignore */ }
+    if (repeat) alarmT = setTimeout(ring, 3400);
+  };
+  ring();
+  const el = $('#alarm');
+  $('#alarmTitle').textContent = title; $('#alarmBody').textContent = body;
+  $('#alarmIco').className = 'alarm-ico ' + (kind === 'done' ? 'done' : 'break');
+  const nx = $('#alarmNext'); nx.hidden = !nextLabel; nx.textContent = nextLabel || '';
+  $('#alarmStop').textContent = repeat ? 'Stop alarm' : 'OK';
+  el.hidden = false; el.classList.remove('closing'); document.body.classList.add('alarm-on');
+  const upd = () => { const sec = Math.floor((Date.now() - alarmStart) / 1000); $('#alarmFor').textContent = repeat ? `Ringing for ${Math.floor(sec / 60)}:${pad(sec % 60)}` : ''; };
+  upd(); alarmClock = setInterval(upd, 1000);
+  setTimeout(() => $('#alarmStop').focus({ preventScroll: true }), 60);
+}
+function stopAlarm() {
+  clearTimeout(alarmT); clearInterval(alarmClock); alarmT = alarmClock = null;
+  if (navigator.vibrate) try { navigator.vibrate(0); } catch (e) { /* ignore */ }
+  const el = $('#alarm'); if (!el || el.hidden) return;
+  document.body.classList.remove('alarm-on');
+  setTimeout(() => updateViews(), 300);
+  if (reduceMotion()) { el.hidden = true; return; }
+  el.classList.add('closing'); setTimeout(() => { el.hidden = true; el.classList.remove('closing'); }, 260);
+}
+// while the alarm is up, Space / Enter / Esc stop it (and do nothing else)
+document.addEventListener('keydown', e => {
+  const el = $('#alarm'); if (!el || el.hidden) return;
+  if (['Escape', 'Enter', ' '].includes(e.key) || e.code === 'Space') { e.preventDefault(); e.stopImmediatePropagation(); stopAlarm(); }
+}, true);
 async function enableNotifications() {
   if (!('Notification' in window)) { toast('This browser does not support notifications'); return; }
   const p = await Notification.requestPermission();
@@ -460,6 +538,24 @@ function greet() {
   const g = h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening';
   return S.settings.name ? `${g}, ${S.settings.name}` : g;
 }
+const GLYPH = {
+  sun: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.6" fill="currentColor"/><path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M5.3 18.7l1.6-1.6M17.1 6.9l1.6-1.6" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>',
+  moon: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z" fill="currentColor"/></svg>',
+};
+function renderHeader(t) {
+  const d = new Date(), h = d.getHours(), night = h >= 17 || h < 5;
+  const day = d.toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' });
+  $('#pageEyebrow').innerHTML = `<span class="eb-ico ${night ? 'moon' : 'sun'}">${GLYPH[night ? 'moon' : 'sun']}</span>${esc(day)}`;
+  if (t.id === 'home') {
+    const g = h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening', name = (S.settings.name || '').trim();
+    $('#pageTitle').innerHTML = name ? `<span class="g-light">${g},</span> <span class="g-name">${esc(name)}</span>` : `<span class="g-name">${g}</span>`;
+    const tl = todayLive(), due = reviewsDue().length;
+    $('#pageSub').innerHTML = `<span class="hp-pill ${S.sw.running || S.pomo.running ? 'live' : tl > 0 ? 'on' : ''}"><i></i><span data-live="today-short">${tl > 0 ? fmtHM(tl) : 'Not started'}</span><b>today</b>${tl >= S.settings.dailyGoal * 3600 ? '<em></em><span>goal done</span>' : ''}${due ? `<em></em><span>${due} to recall</span>` : ''}</span>`;
+  } else {
+    $('#pageTitle').textContent = t.title();
+    $('#pageSub').textContent = t.sub;
+  }
+}
 let current = (location.hash || '#home').slice(1);
 if (!TABS.some(t => t.id === current)) current = 'home';
 let lastTimerTab = 'timer';
@@ -498,6 +594,11 @@ function openMoreSheet() {
 /* ================= Icons ================= */
 const IC = {
   arrow: '<path d="M7 17 17 7M8 7h9v9"/>',
+  star: '<path d="m12 3.6 2.6 5.3 5.8.8-4.2 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8-4.2-4.1 5.8-.8z"/>',
+  rew: '<path d="M11.5 6v12L3 12zM21 6v12l-8.5-6z"/>',
+  fwd: '<path d="M12.5 6v12L21 12zM3 6v12l8.5-6z"/>',
+  moon: '<path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/>',
+  gear: '<circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v2.4M12 18.8v2.4M2.8 12h2.4M18.8 12h2.4M5.5 5.5l1.7 1.7M16.8 16.8l1.7 1.7M5.5 18.5l1.7-1.7M16.8 7.2l1.7-1.7"/>',
   play: '<path d="M7 4.5v15l13-7.5z"/>',
   pause: '<path d="M6.5 4h4v16h-4zM13.5 4h4v16h-4z"/>',
   stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
@@ -512,18 +613,34 @@ const IC = {
   later: '<path d="M5 12h13M13 6l6 6-6 6"/>',
   spark: '<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/>',
   down: '<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>',
+  flame: '<path d="M12 3c.8 3.4 5 5.6 5 10.2A5 5 0 0 1 12 18.5a5 5 0 0 1-5-5.3c0-2.3 1.2-3.8 2.5-4.8.2 1.7 1 2.7 2.2 3.2C11.2 9.2 11.4 6 12 3z"/>',
+  clock: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
+  cal: '<rect x="3.5" y="5" width="17" height="15.5" rx="4"/><path d="M3.5 10h17M8 3v4M16 3v4"/>',
+  lanes: '<path d="M4 6h9M4 12h15M4 18h6"/>',
+  pie: '<path d="M12 3.5a8.5 8.5 0 1 0 8.5 8.5H12z"/><path d="M15.2 3.6a8.5 8.5 0 0 1 5.2 5.2h-5.2z"/>',
+  bars: '<path d="M5 20v-7M10 20V6M15 20v-9M20 20V9"/>',
+  recall: '<path d="M20.5 12a8.5 8.5 0 1 1-2.6-6.1L20.5 8"/><path d="M20.5 3.5V8H16M12 8v4l2.8 1.8"/>',
+  list: '<path d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r=".6"/><circle cx="4.5" cy="12" r=".6"/><circle cx="4.5" cy="18" r=".6"/>',
+  focus: '<circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="4"/>',
+  sliders: '<path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/>',
 };
+/* coloured glyph tile shown before widget titles */
+const WC = { orange: 'var(--sys-orange)', blue: 'var(--sys-blue)', pink: 'var(--sys-pink)', green: 'var(--sys-green)', purple: 'var(--sys-purple)', teal: 'var(--sys-teal)', indigo: 'var(--sys-indigo)', yellow: 'var(--sys-yellow)' };
+const wi = (n, c) => `<span class="w-ico" style="--c:${WC[c]}" aria-hidden="true"><svg class="i" viewBox="0 0 24 24">${IC[n]}</svg></span>`;
 const ic = n => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${IC[n]}</svg>`;
 const icf = n => `<svg class="i fill" viewBox="0 0 24 24" aria-hidden="true">${IC[n]}</svg>`;
+const ICON_GEAR = ic('gear');
+const ICON_LOGO = '<svg viewBox="0 0 64 64" aria-hidden="true"><path d="M18 46V18l28 28z" fill="#fff"/><circle cx="42" cy="22" r="6" fill="#fff"/></svg>';
 const goBtn = (tab, label) => `<button class="icon-btn" data-go="${tab}" type="button" aria-label="${label}" title="${label}">${ic('arrow')}</button>`;
 
 /* ================= Render: shell ================= */
 function render() {
   document.documentElement.dataset.theme = S.settings.theme;
+  applyBg();
   renderNav();
   const t = TABS.find(x => x.id === current);
-  $('#pageTitle').textContent = t.title();
-  $('#pageSub').textContent = t.sub;
+  renderHeader(t);
+  $('#navTitle').textContent = t.label;
   $$('.tab').forEach(sec => { sec.hidden = sec.dataset.tab !== current; });
   const due = reviewsDue().length;
   $('#bellBadge').hidden = !due;
@@ -538,20 +655,20 @@ function playEnter(sec) {
   if (!sec || reduceMotion()) return;
   sec.classList.remove('enter'); document.body.classList.remove('nav-enter');
   void sec.offsetWidth; // restart CSS animations
-  sec.querySelectorAll('.card, .review-card, .seg, .mobile-cta, .summary-line').forEach((el, i) => el.style.setProperty('--d', `${Math.min(i, 9) * 55}ms`));
+  sec.querySelectorAll('.card, .review-card, .seg, .mobile-cta, .summary-line').forEach((el, i) => el.style.setProperty('--d', `${Math.min(i, 6) * 35}ms`));
   sec.classList.add('enter'); document.body.classList.add('nav-enter');
   clearTimeout(enterT);
   enterT = setTimeout(() => { sec.classList.remove('enter'); document.body.classList.remove('nav-enter'); }, 1800);
   const ease = t => 1 - Math.pow(1 - t, 3);
   sec.querySelectorAll('[data-count]').forEach(el => {
-    const to = +el.dataset.count, fmt = COUNT_FMT[el.dataset.fmt || 'int'], final = el.textContent, t0 = performance.now(), dur = 900;
+    const to = +el.dataset.count, fmt = COUNT_FMT[el.dataset.fmt || 'int'], final = el.innerHTML, t0 = performance.now(), dur = 900;
     if (!(to > 0)) return;
     el.classList.add('counting');
     const step = now => {
       const p = Math.min(1, (now - t0) / dur);
       if (!el.isConnected) return;
       if (p < 1) { el.textContent = fmt(to * ease(p)); requestAnimationFrame(step); }
-      else { el.textContent = final; el.classList.remove('counting'); }
+      else { el.innerHTML = final; el.classList.remove('counting'); }
     };
     requestAnimationFrame(step);
   });
@@ -586,6 +703,7 @@ const phaseName = p => (p === 'focus' ? 'Focus' : p === 'short' ? 'Short break' 
 let homeIntro = true;
 const fmtLong = sec => { sec = Math.max(0, Math.round(sec)); const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60); return h ? `${h} hr ${m} min` : `${m} min`; };
 const fmtClock = sec => { sec = Math.max(0, Math.floor(sec)); return `${pad(Math.floor(sec / 3600))}:${pad(Math.floor((sec % 3600) / 60))}`; };
+const fmtLongH = sec => fmtLong(sec).replace(/([a-z]+)/g, '<small>$1</small>');
 const initial = s => (String(s || '?').trim().charAt(0) || '?').toUpperCase();
 const SUBJ_COLORS = ['var(--s1)', 'var(--s2)', 'var(--s3)'];
 
@@ -619,10 +737,10 @@ function updateDials() {
 
 /* 270° gauge for the activity-rings card */
 function gauge(p, label, value, color) {
-  const r = 34, C = 2 * Math.PI * r, arc = C * 0.75, f = arc * clamp(p, 0, 1);
-  return `<div class="gauge"><div class="g-ring"><svg viewBox="0 0 84 84" aria-hidden="true">
-    <circle cx="42" cy="42" r="${r}" class="g-track" stroke-dasharray="${arc} ${C}" transform="rotate(135 42 42)"/>
-    ${f > 0 ? `<circle cx="42" cy="42" r="${r}" class="g-fill" style="stroke:${color}" stroke-dasharray="${f} ${C}" transform="rotate(135 42 42)"/>` : ''}</svg>
+  const r = 34, C = 2 * Math.PI * r, arc = C, f = arc * clamp(p, 0, 1);
+  return `<div class="gauge" style="--gc:${color}"><div class="g-ring"><svg viewBox="0 0 84 84" aria-hidden="true">
+    <circle cx="42" cy="42" r="${r}" class="g-track" stroke-dasharray="${arc} ${C}" transform="rotate(-90 42 42)"/>
+    ${f > 0 ? `<circle cx="42" cy="42" r="${r}" class="g-fill" style="stroke:${color}" stroke-dasharray="${f} ${C}" transform="rotate(-90 42 42)"/>` : ''}</svg>
     <strong>${value}</strong></div><span>${label}</span></div>`;
 }
 
@@ -671,113 +789,146 @@ function timelineHTML() {
     </div></div>`;
 }
 
+let dateView = 'week';
+const MONTH_FULL = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+/* smooth SVG path through points (Catmull-Rom → Bézier) */
+function smoothPath(pts) {
+  if (pts.length < 2) return '';
+  let d = `M${pts[0][0].toFixed(1)} ${pts[0][1].toFixed(1)}`;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[i - 1] || pts[i], p1 = pts[i], p2 = pts[i + 1], p3 = pts[i + 2] || p2;
+    const c1 = [p1[0] + (p2[0] - p0[0]) / 6, p1[1] + (p2[1] - p0[1]) / 6], c2 = [p2[0] - (p3[0] - p1[0]) / 6, p2[1] - (p3[1] - p1[1]) / 6];
+    d += ` C${c1[0].toFixed(1)} ${c1[1].toFixed(1)} ${c2[0].toFixed(1)} ${c2[1].toFixed(1)} ${p2[0].toFixed(1)} ${p2[1].toFixed(1)}`;
+  }
+  return d;
+}
+/* small donut used by the fitness tiles and the glow capsules */
+function donut(p, size, stroke, cls, grad = '') {
+  const r = (size - stroke) / 2, C = 2 * Math.PI * r, f = C * clamp(p, 0, 1);
+  return `<svg class="donut ${cls}" viewBox="0 0 ${size} ${size}" width="${size}" height="${size}" aria-hidden="true">${grad}
+    <circle class="dn-track" cx="${size / 2}" cy="${size / 2}" r="${r}" stroke-width="${stroke}"/>
+    ${f > 0 ? `<circle class="dn-fill ring-fill" style="--c:${C}" cx="${size / 2}" cy="${size / 2}" r="${r}" stroke-width="${stroke}" stroke-dasharray="${C}" stroke-dashoffset="${C - f}" transform="rotate(-90 ${size / 2} ${size / 2})"/>` : ''}</svg>`;
+}
 function renderHome() {
   setTimeout(() => { homeIntro = false; }, 0);
   const t = today(), td = parseD(t), goal = S.settings.dailyGoal * 3600, every = S.settings.every;
   const ws = weekStartKey(), wp = weekProgress(ws);
   const wDone = wp.reduce((a, s) => a + s.done, 0), wTarget = wp.reduce((a, s) => a + s.weekly * 3600, 0);
   const due = reviewsDue(), live = todayLive(), thisWeek = sumRange(ws, t);
-  const nPomo = pomoCountToday();
-  const reviewedToday = S.reviews.filter(r => r.history.some(h => h.date === t)).length;
-  const recallP = due.length ? reviewedToday / (reviewedToday + due.length) : (S.reviews.length ? 1 : 0);
+  const nPomo = pomoCountToday(), stk = streak();
   const swOn = S.sw.running || S.sw.acc > 0;
+  const dayTot = k => (k === t ? live : dayTotals(k).total);
 
-  // today by subject
-  const bySubj = {};
-  S.sessions.filter(s => s.date === t).forEach(s => { const n = subjOf(s.subjectId)?.name || 'General'; bySubj[n] = (bySubj[n] || 0) + s.seconds; });
-  const topToday = Object.entries(bySubj).sort((a, b) => b[1] - a[1]).slice(0, 2);
+  /* --- date widget (frosted glass over a colour glow) --- */
+  const strip = Array.from({ length: 7 }, (_, i) => addDays(t, i - 3));
+  const drop = [30, 15, 5, 0, 5, 15, 30];
+  const weekHTML = `<div class="dw-days">
+      <svg class="dw-arc" viewBox="0 0 700 140" preserveAspectRatio="none" aria-hidden="true"><path d="M-10 62 Q350 -6 710 62"/><path d="M-10 136 Q350 68 710 136"/></svg>
+      ${strip.map((k, i) => { const d = parseD(k), v = dayTot(k); return `<button class="dw-day ${k === t ? 'on' : ''} ${v > 0 ? 'has' : ''} ${k > t ? 'future' : ''}" style="--y:${drop[i]}px;--i:${i}" data-tip-day="${k}" data-go="log" type="button"><small>${DOW[d.getDay()]}</small><b>${d.getDate()}</b></button>`; }).join('')}
+    </div>`;
+  const first = new Date(td.getFullYear(), td.getMonth(), 1), lead = (first.getDay() + 6) % 7, nDays = new Date(td.getFullYear(), td.getMonth() + 1, 0).getDate();
+  let cells = '';
+  for (let i = 0; i < lead; i++) cells += '<span></span>';
+  for (let d = 1; d <= nDays; d++) { const k = `${td.getFullYear()}-${pad(td.getMonth() + 1)}-${pad(d)}`; cells += `<span class="${k === t ? 'on' : ''} ${dayTot(k) > 0 ? 'has' : ''}" ${dayTot(k) > 0 ? `data-tip-day="${k}"` : ''}>${d}</span>`; }
+  const monthHTML = `<div class="dw-month">${['M', 'T', 'W', 'T', 'F', 'S', 'S'].map(x => `<em>${x}</em>`).join('')}${cells}</div>`;
 
-  // week by subject (split bar)
-  const wk = {}; weekSessions(ws).forEach(s => { const n = subjOf(s.subjectId)?.name || 'General'; wk[n] = (wk[n] || 0) + s.seconds; });
-  const wkSorted = Object.entries(wk).filter(([n]) => n !== 'General').sort((a, b) => b[1] - a[1]);
-  const segs = wkSorted.slice(0, 3).map(([n, v], i) => ({ n, v, c: SUBJ_COLORS[i] }));
-  const rest = wkSorted.slice(3).reduce((a, [, v]) => a + v, 0) + (wk.General || 0);
-  if (rest > 0) segs.push({ n: wkSorted.length > 3 ? 'Other' : 'General', v: rest, c: 'var(--seg-rest)' });
-  const wkTotal = segs.reduce((a, s) => a + s.v, 0);
+  /* --- 14-day trend for the dark chart card --- */
+  const last = Array.from({ length: 14 }, (_, i) => addDays(t, i - 13)).map(k => ({ k, v: dayTot(k) }));
+  const sum14 = last.reduce((a, d) => a + d.v, 0), a7 = last.slice(7).reduce((a, d) => a + d.v, 0), b7 = last.slice(0, 7).reduce((a, d) => a + d.v, 0);
+  const chg = b7 > 0 ? Math.round(((a7 - b7) / b7) * 100) : (a7 > 0 ? 100 : 0);
+  const maxV = Math.max(goal, ...last.map(d => d.v)) || 1;
+  const pts = last.map((d, i) => [6 + (i * 288) / 13, 104 - (d.v / maxV) * 88]);
+  const line = smoothPath(pts), area = line ? `${line} L${pts[pts.length - 1][0]} 120 L${pts[0][0]} 120 Z` : '';
 
-  // hours today
-  const bins = hourBins(t), H0 = 6, hrs = bins.slice(H0), maxBin = 3600, nowH = new Date().getHours();
-  const peak = bins.indexOf(Math.max(...bins));
-  const peakLbl = h => (h === 0 ? '12 AM' : h === 12 ? '12 PM' : h < 12 ? `${h} AM` : `${h - 12} PM`);
+  /* --- 10-day sparkline for the streak tile --- */
+  const spark = Array.from({ length: 10 }, (_, i) => dayTot(addDays(t, i - 9)));
+  const smax = Math.max(...spark) || 1, sp = spark.map((v, i) => [4 + i * 10.2, 44 - (v / smax) * 36]);
+  const weekBars = Array.from({ length: 7 }, (_, i) => addDays(ws, i));
+  const wbMax = Math.max(goal, ...weekBars.map(dayTot)) || 1;
 
+  const subj = subjOf(S.sw.subjectId);
+  const mdTitle = S.sw.topic || subj?.name || 'Study timer';
+  const mdSub = S.sw.running ? `Studying · <span data-live="sw">${fmtHMS(swElapsed())}</span>` : swOn ? `Paused at ${fmtHMS(swElapsed())}` : (subj ? subjLabel(S.sw.subjectId, S.sw.subId) : 'Ready when you are');
+  const goalP = clamp(live / goal, 0, 1), weekP = wTarget ? clamp(wDone / wTarget, 0, 1) : clamp(thisWeek / (goal * 7), 0, 1);
+  const gradG = '<defs><linearGradient id="cgG" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#6dffb8"/><stop offset="1" stop-color="#12b886"/></linearGradient></defs>';
+  const gradP = '<defs><linearGradient id="cgP" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ff6ec4"/><stop offset="1" stop-color="#a34dff"/></linearGradient></defs>';
   const recent = [...S.sessions].sort((a, b) => b.start - a.start).slice(0, 4);
 
   $('#tab-home').innerHTML = `
-  <div class="bento">
-    <div class="card w-date">
-      <div class="wd-top"><span class="wd-num" data-count="${td.getDate()}">${td.getDate()}</span><div><strong>${['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][td.getDay()]}</strong><small>${MON[td.getMonth()]} ${td.getFullYear()}</small></div></div>
-      <button class="wd-event" data-go="reviews" type="button"><strong>${due.length ? esc(due[0].topic) : 'Nothing to recall'}</strong><small>${due.length ? `Recall today${due.length > 1 ? `, +${due.length - 1} more` : ''}` : 'You are all caught up'}</small></button>
-    </div>
-
-    <div class="card w-total">
-      <span class="w-label">Total time today</span>
-      <div class="w-big" data-live="today-long" data-count="${live}" data-fmt="long">${fmtLong(live)}</div>
-      ${topToday.length ? `<div class="sj-list">${topToday.map(([n, v], i) => `<div class="sj"><span class="tile" style="--c:${SUBJ_COLORS[i]}">${esc(initial(n))}</span><div><strong>${esc(n)}</strong><small>${fmtHM(v)}</small></div></div>`).join('')}</div>`
-        : `<p class="w-hint">Start the timer and your subjects show up here.</p>`}
-      ${swOn ? `<button class="strip" data-go="timer" type="button">Open timer</button>` : `<button class="strip" data-act="sw-start-go" type="button">Start timer</button>`}
-    </div>
-
-    <div class="card black w-rings">
-      <div class="wr-head"><span class="dot"></span>${streak()} day streak</div>
-      <div class="gauges">
-        ${gauge(live / goal, 'Today', fmtHM(live), 'var(--g1)')}
-        ${gauge(nPomo / every, 'Focus', `${nPomo}/${every}`, 'var(--g2)')}
-        ${gauge(recallP, 'Recall', due.length ? `${due.length} left` : S.reviews.length ? 'Done' : '–', 'var(--g3)')}
-        ${gauge(wTarget ? wDone / wTarget : 0, 'Week', wTarget ? Math.round((wDone / wTarget) * 100) + '%' : '–', 'var(--g4)')}
-      </div>
-    </div>
-
-    <div class="card black w-tracker">
-      <div class="row between" style="align-items:flex-start"><div><div class="w-title">Time tracker</div><div class="w-sub">Week total: <b>${fmtH(thisWeek)}</b></div></div>
-        ${S.sw.running ? `<span class="pill-live"><span class="dot"></span><span data-live="sw">${fmtHMS(swElapsed())}</span></span>` : swOn ? `<span class="pill-live off">Paused</span>` : `<span class="pill-live off">Goal ${S.settings.dailyGoal}h</span>`}</div>
-      ${dial('today', `<strong data-live="today-hm">${fmtClock(live)}</strong><small>hours today</small>`)}
-      <div class="ctl-row">
-        <div class="row" style="gap:10px">
-          <button class="sq-ctl white" data-act="sw-toggle" type="button" aria-label="${S.sw.running ? 'Pause' : 'Start'} study timer">${icf(S.sw.running ? 'pause' : 'play')}</button>
-          <button class="sq-ctl" data-act="sw-stop" type="button" aria-label="Stop and save" title="Stop and save" ${swOn ? '' : 'disabled'}>${icf('stop')}</button>
+  <div class="bento ref">
+    <div class="w-datewrap">
+      <div class="dw-glow" aria-hidden="true"><i></i><i></i><i></i></div>
+      <div class="card dw">
+        <div class="dw-top">
+          <div class="dw-seg" role="tablist"><button type="button" class="${dateView === 'week' ? 'active' : ''}" data-act="date-view" data-v="week">Weekly</button><button type="button" class="${dateView === 'month' ? 'active' : ''}" data-act="date-view" data-v="month">Monthly</button></div>
+          <button class="dw-gear" data-go="settings" type="button" aria-label="Settings">${ICON_GEAR}</button>
         </div>
-        <button class="sq-ctl lime" data-act="quick-log" type="button" aria-label="Add time"><span class="bubble">Add time</span>${ic('plus')}</button>
+        <div class="dw-title"><span>${MONTH_FULL[td.getMonth()]}</span><span data-count="${td.getDate()}">${td.getDate()}</span></div>
+        ${dateView === 'week' ? weekHTML : monthHTML}
+        <div class="dw-foot">
+          <button class="dw-note" data-act="quick-log" type="button">${ic('edit')}<span>Add study time…</span></button>
+          <button class="dw-new" data-act="add-review" type="button">${ic('plus')}New topic</button>
+        </div>
       </div>
     </div>
+
+    <div class="card w-media">
+      <div class="md-top"><span class="md-art ${S.sw.running ? 'running' : ''}" style="--sec:-${(swElapsed() % 60).toFixed(2)}s" aria-hidden="true"><svg viewBox="0 0 24 24"><path class="md-crown" d="M9.5 2.6h5M12 2.6v2.6M18.4 6.4l1.5-1.5"/><circle class="md-face" cx="12" cy="13.6" r="7.6"/><path class="md-ticks" d="M12 7.4v1.2M12 18.6v1.2M5.8 13.6h1.2M17 13.6h1.2"/><line class="md-hand" x1="12" y1="13.6" x2="12" y2="8.6"/><circle class="md-pin" cx="12" cy="13.6" r="1.4"/></svg></span><div class="md-info"><strong>${esc(mdTitle)}</strong><span>${mdSub}</span></div></div>
+      <div class="md-ctl">
+        <button type="button" data-act="sw-discard" aria-label="Discard timer" title="Discard" ${swOn ? '' : 'disabled'}>${icf('rew')}</button>
+        <button type="button" class="md-play" data-act="sw-toggle" aria-label="${S.sw.running ? 'Pause' : 'Start'} study timer">${icf(S.sw.running ? 'pause' : 'play')}</button>
+        <button type="button" data-act="sw-stop" aria-label="Stop and save" title="Stop and save" ${swOn ? '' : 'disabled'}>${icf('fwd')}</button>
+      </div>
+      <div class="md-bar"><i style="width:${goalP * 100}%"></i></div>
+      <div class="md-times"><span data-live="today-hm">${fmtClock(live)}</span><span>${pad(S.settings.dailyGoal)}:00</span></div>
+    </div>
+
+    <div class="w-caps">
+      <div class="cap">${donut(goalP, 64, 11, 'g', gradG)}<div><strong data-count="${Math.round(goalP * 100)}">${Math.round(goalP * 100)}%</strong><small>Daily goal</small></div></div>
+      <div class="cap">${donut(weekP, 64, 11, 'p', gradP)}<div><strong>${fmtH(thisWeek)}</strong><small>This week</small></div></div>
+    </div>
+
+    <div class="card ft peach"><div class="ft-head">${wi('flame', 'orange')}Today</div>
+      <div class="ft-body"><div class="ft-val"><strong data-live="today-hm">${fmtClock(live)}</strong><small>of ${S.settings.dailyGoal} hours</small></div>${donut(goalP, 70, 10, 'o')}</div></div>
+    <div class="card ft sky"><div class="ft-head">${wi('focus', 'blue')}Focus</div>
+      <div class="ft-body"><div class="ft-val"><strong data-count="${nPomo}">${nPomo}</strong><small>of ${every} sprints</small></div>${donut(nPomo / every, 70, 10, 'b')}</div></div>
+    <div class="card ft cream"><div class="ft-head">${wi('moon', 'yellow')}Week</div>
+      <div class="ft-body"><div class="ft-val"><strong>${(thisWeek / 3600).toFixed(1)}</strong><small>${wTarget ? `of ${Math.round(wTarget / 3600)} hours` : 'hours this week'}</small></div>
+      <div class="ft-bars">${weekBars.map((k, i) => `<i class="${k === t ? 'on' : ''}" style="--i:${i};height:${Math.max(8, (dayTot(k) / wbMax) * 100)}%" data-tip-day="${k}"></i>`).join('')}</div></div></div>
+    <div class="card ft mint"><div class="ft-head">${wi('spark', 'green')}Streak</div>
+      <div class="ft-body"><div class="ft-val"><strong data-count="${stk}">${stk}</strong><small>day${stk === 1 ? '' : 's'} in a row</small></div>
+      <svg class="ft-line" viewBox="0 0 100 50" aria-hidden="true"><path d="${smoothPath(sp)}"/></svg></div></div>
 
     <div class="card w-timeline">
-      <div class="card-head"><span class="w-title">Study sessions</span><button class="icon-btn" data-go="progress" type="button" aria-label="Open progress">${ic('arrow')}</button></div>
+      <div class="card-head"><span class="w-title">${wi('lanes', 'blue')}Study sessions</span><button class="icon-btn" data-go="progress" type="button" aria-label="Open progress">${ic('arrow')}</button></div>
       ${timelineHTML()}
       <div class="legend-row mt-16">${['stopwatch', 'pomodoro'].map(s => `<span><i class="sw" style="background:${SRC[s].color}"></i>${SRC[s].label}</span>`).join('')}<span class="muted">Manual entries have no clock time</span></div>
     </div>
 
-    <div class="card w-week">
-      <div class="card-head"><div><div class="w-title">This week</div><div class="w-sub">${fmtH(thisWeek)}${wTarget ? ` of ${fmtH(wTarget, 0)}` : ''}</div></div><button class="link-btn" data-go="targets" type="button">Targets ${ic('right')}</button></div>
-      <div class="wk-pills">${Array.from({ length: 7 }, (_, i) => addDays(ws, i)).map((k, i) => {
-        const v = k === t ? live : dayTotals(k).total;
-        return `<div class="wk-pill ${k === t ? 'today' : ''} ${k > t ? 'future' : ''}" data-tip-day="${k}"><i class="wk-fill" style="--i:${i};height:${clamp(v / goal, 0, 1) * 100}%"></i><span class="wk-dot ${v > 0 ? 'on' : ''}"></span><small>${DOW[parseD(k).getDay()].charAt(0)}</small><b>${parseD(k).getDate()}</b></div>`;
-      }).join('')}</div>
+    <div class="card w-notes">
+      <div class="card-head"><span class="w-title">${wi('recall', 'blue')}Recall today</span><button class="link-btn" data-act="add-review" type="button">${ic('plus')}Add</button></div>
+      ${due.length ? `<div class="nstack">${due.slice(0, 3).map((r, i) => { const late = diffDays(r.due, t); return `<button class="note" style="--n:${i}" data-go="reviews" type="button">
+          <span class="n-ico">${ICON_LOGO}</span>
+          <span class="n-main"><span class="n-top"><b><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2 1.5 8 5 2 8.5z"/></svg>Recall</b><time>${late > 0 ? `${late}d late` : 'Today'}</time></span>
+          <strong>${esc(r.topic)}</strong><small>${esc(subjLabel(r.subjectId, r.subId))}, studied ${relDay(r.studied)}</small></span>
+          <span class="n-star">${ic('star')}</span></button>`; }).join('')}</div>`
+        : `<p class="w-hint">You're all caught up. New topics come back on day ${S.settings.intervals.slice(0, 3).join(', ')} and so on.</p>`}
     </div>
 
-    <div class="card w-split">
-      <span class="w-label">Week by subject</span>
-      <div class="w-big" data-count="${wkTotal}" data-fmt="h">${fmtH(wkTotal)}</div>
-      ${segs.length ? `<div class="split-lbls">${segs.map(s => `<span style="flex:${s.v}">${Math.round((s.v / wkTotal) * 100) >= 8 ? Math.round((s.v / wkTotal) * 100) + '%' : ''}</span>`).join('')}</div>
-        <div class="split-bar">${segs.map((s, i) => `<i style="--i:${i};flex:${s.v};background:${s.c}" title="${esc(s.n)}: ${fmtHM(s.v)}"></i>`).join('')}</div>
-        <div class="legend-row mt-16">${segs.map(s => `<span><i class="sw" style="background:${s.c}"></i>${esc(s.n)} <span class="muted">${fmtHM(s.v)}</span></span>`).join('')}</div>`
-        : `<p class="w-hint">${S.subjects.length ? 'No study logged this week yet.' : 'Add subjects to see where your week goes.'}</p>${S.subjects.length ? '' : `<button class="btn sm mt-16" data-act="add-subject" type="button">${ic('plus')}Add subject</button>`}`}
-    </div>
-
-    <div class="card black w-hours">
-      <div class="row between"><span class="w-title">Today by hour</span><span class="w-sub">${bins[peak] >= 60 ? `Peak ${peakLbl(peak)}` : 'No timer yet'}</span></div>
-      <div class="hours">${hrs.map((v, i) => `<i style="--i:${i}" class="${i + H0 === nowH ? 'now' : ''}" title="${peakLbl(i + H0)}: ${fmtHM(v)}"><b style="height:${clamp(v / maxBin, 0, 1) * 100}%"></b></i>`).join('')}</div>
-      <div class="hours-axis"><span>6 AM</span><span>12 PM</span><span>6 PM</span><span>12 AM</span></div>
-    </div>
-
-    <div class="card w-recall">
-      <div class="card-head"><span class="w-title">Recall today ${due.length ? `<span class="count-pill">${due.length}</span>` : ''}</span><button class="link-btn" data-act="add-review" type="button">${ic('plus')}Add</button></div>
-      ${due.length ? `<div class="ios-list">${due.slice(0, 3).map(r => { const late = diffDays(r.due, t); return `<button class="ios-row" data-go="reviews" type="button"><span class="tile">${esc(initial(subjOf(r.subjectId)?.name || r.topic))}</span><span class="ir-main"><strong>${esc(r.topic)}</strong><small>${esc(subjLabel(r.subjectId, r.subId))}</small></span>${late > 0 ? `<span class="badge-red">${late}d late</span>` : ''}<span class="chev">${ic('right')}</span></button>`; }).join('')}</div>`
-        : `<p class="w-hint">Nothing due. Topics you log come back here on day ${S.settings.intervals.slice(0, 3).join(', ')}…</p>`}
+    <div class="card w-trend">
+      <div class="tr-head"><span>Your last two weeks</span>${sum14 > 0 ? `<span class="tr-chip ${chg >= 0 ? 'up' : 'down'}">${chg >= 0 ? '▲' : '▼'} ${Math.abs(chg)}%</span>` : ''}</div>
+      <div class="tr-big">${fmtLongH(sum14)}</div>
+      <svg class="tr-chart" viewBox="0 0 300 120" preserveAspectRatio="none" aria-hidden="true">
+        <defs><linearGradient id="trf" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffd25a" stop-opacity=".42"/><stop offset="1" stop-color="#ffd25a" stop-opacity="0"/></linearGradient></defs>
+        <path class="tr-grid" d="M0 30H300M0 62H300M0 94H300"/>
+        <path class="tr-area" d="${area}"/><path class="tr-line" d="${line}"/>
+        <circle class="tr-dot" cx="${pts[13][0]}" cy="${pts[13][1]}" r="4.5"/></svg>
+      <div class="tr-axis"><span>${fmtShort(last[0].k)}</span><span>${fmtShort(last[7].k)}</span><span>Today</span></div>
     </div>
 
     <div class="card w-recent">
-      <div class="card-head"><span class="w-title">Recent</span><button class="link-btn" data-act="quick-log" type="button">${ic('plus')}Log</button></div>
-      ${recent.length ? `<div class="list">${recent.map(s => sessionRow(s)).join('')}</div>` : `<p class="w-hint">Nothing logged yet. Start a timer or log your study.</p>`}
+      <div class="card-head"><span class="w-title">${wi('list', 'indigo')}Recent</span><button class="link-btn" data-act="quick-log" type="button">${ic('plus')}Log</button></div>
+      ${recent.length ? `<div class="list">${recent.map(s => sessionRow(s)).join('')}</div>` : `<p class="w-hint">Your sessions will show up here. Start the timer whenever you're ready.</p>`}
     </div>
   </div>`;
 }
@@ -799,14 +950,14 @@ function renderTimer() {
   $('#tab-timer').innerHTML = `${timerSeg()}
   <div class="grid g-split">
     <div class="card black timer-card">
-      <div class="row between"><span class="status ${S.sw.running ? 'on' : ''}"><span class="dot"></span>${S.sw.running ? 'Running' : el > 0 ? 'Paused' : 'Ready'}</span><span class="card-sub kbd-hint"><span class="kbd">Space</span> start / pause</span></div>
+      <div class="row between"><span class="status ${S.sw.running ? 'on' : ''}"><span class="dot"></span>${S.sw.running ? 'Running' : el > 0 ? 'Paused' : 'Ready'}</span><span class="card-sub kbd-hint"><span class="kbd">Space</span> start / pause</span>${viewBtns('sw')}</div>
       ${dial('today', `<strong data-live="sw">${fmtHMS(el)}</strong><small>today <span data-live="today-big">${fmtHM(todayLive())}</span> of ${S.settings.dailyGoal}h</small>`)}
       <div class="ctl-row">
         <div class="row" style="gap:10px">
-          <button class="sq-ctl white big" data-act="sw-toggle" type="button" aria-label="${S.sw.running ? 'Pause' : 'Start'}">${icf(S.sw.running ? 'pause' : 'play')}</button>
-          <button class="sq-ctl big" data-act="sw-stop" type="button" aria-label="Stop and save" title="Stop and save" ${el > 0 ? '' : 'disabled'}>${icf('stop')}</button>
+          <button class="sq-ctl white big ${S.sw.running ? 'on' : ''}" data-act="sw-toggle" type="button">${S.sw.running ? 'Pause' : el > 0 ? 'Resume' : 'Start'}</button>
+          <button class="sq-ctl big" data-act="sw-stop" type="button" title="Stop and save" ${el > 0 ? '' : 'disabled'}>Save</button>
         </div>
-        <button class="sq-ctl big" data-act="sw-discard" type="button" aria-label="Discard" title="Discard" ${el > 0 ? '' : 'disabled'}>${ic('x')}</button>
+        <button class="sq-ctl big" data-act="sw-discard" type="button" title="Discard" ${el > 0 ? '' : 'disabled'}>Cancel</button>
       </div>
       <div class="timer-setup">
         ${subjectFields('sw', S.sw.subjectId, S.sw.subId)}
@@ -815,11 +966,11 @@ function renderTimer() {
     </div>
     <div class="stack">
       <div class="card">
-        <div class="card-head"><span class="w-title">Today</span><span class="card-sub">goal ${S.settings.dailyGoal}h</span></div>
+        <div class="card-head"><span class="w-title" style="--tc:${WC.orange}">${wi('clock', 'orange')}Today</span><span class="card-sub">goal ${S.settings.dailyGoal}h</span></div>
         <div class="row" style="gap:24px;flex-wrap:nowrap">${ring(todayLive() / goal, 96, 8, fmtHM(todayLive()))}<div style="flex:1">${srcLegend(tt)}</div></div>
       </div>
       <div class="card">
-        <div class="card-head"><span class="w-title">Sessions today</span></div>
+        <div class="card-head"><span class="w-title" style="--tc:${WC.indigo}">${wi('list', 'indigo')}Sessions today</span></div>
         ${todays.length ? `<div class="list">${todays.map(s => sessionRow(s, true)).join('')}</div>` : `<div class="empty">No sessions yet. Press play, study, then stop to save.</div>`}
       </div>
     </div>
@@ -835,20 +986,21 @@ function renderPomo() {
   $('#tab-pomo').innerHTML = `${timerSeg()}
   <div class="grid g-split">
     <div class="card black pomo-wrap">
+      ${viewBtns('pomo')}
       <div class="segmented" role="tablist">${['focus', 'short', 'long'].map(ph => `<button type="button" role="tab" aria-selected="${p.phase === ph}" class="${p.phase === ph ? 'active' : ''}" data-act="pomo-phase" data-phase="${ph}">${phaseName(ph)}</button>`).join('')}</div>
       ${dial('pomo', `<strong data-live="pomo">${fmtMS(rem)}</strong><small>${p.running ? (p.phase === 'focus' ? 'focusing' : 'on a break') : rem < dur ? 'paused' : dur / 60 + ' min'}</small>`)}
       <div class="ctl-row">
         <div class="row" style="gap:10px">
-          <button class="sq-ctl white big" data-act="pomo-toggle" type="button" aria-label="${p.running ? 'Pause' : 'Start'}">${icf(p.running ? 'pause' : 'play')}</button>
-          <button class="sq-ctl big" data-act="pomo-skip" type="button" aria-label="Skip to next" title="Skip to next">${ic('skip')}</button>
+          <button class="sq-ctl white big ${p.running ? 'on' : ''}" data-act="pomo-toggle" type="button">${p.running ? 'Pause' : 'Start'}</button>
+          <button class="sq-ctl big" data-act="pomo-skip" type="button" title="Skip to next">Skip</button>
         </div>
         <div class="pomo-dots" title="${n} pomodoros today">${Array.from({ length: dots }, (_, i) => `<i class="${i < n ? 'on' : ''}"></i>`).join('')}</div>
-        <button class="sq-ctl big" data-act="pomo-reset" type="button" aria-label="Reset" title="Reset">${ic('reset')}</button>
+        <button class="sq-ctl big" data-act="pomo-reset" type="button" title="Reset">Reset</button>
       </div>
     </div>
     <div class="stack">
       <div class="card">
-        <div class="card-head"><span class="w-title">Focus on</span></div>
+        <div class="card-head"><span class="w-title" style="--tc:${WC.pink}">${wi('focus', 'pink')}Focus on</span></div>
         <div class="form-grid">
           ${subjectFields('pomo', p.subjectId, p.subId)}
           <label class="field full"><span>Topic</span><input data-bind="pomo.topic" value="${esc(p.topic)}" placeholder="e.g. Organic chemistry — alkenes" autocomplete="off"></label>
@@ -856,7 +1008,7 @@ function renderPomo() {
         </div>
       </div>
       <div class="card">
-        <div class="card-head"><span class="w-title">Lengths (minutes)</span><button class="btn ghost sm" data-act="pomo-defaults" type="button">25 / 5</button></div>
+        <div class="card-head"><span class="w-title" style="--tc:${WC.teal}">${wi('sliders', 'teal')}Lengths (minutes)</span><button class="btn ghost sm" data-act="pomo-defaults" type="button">25 / 5</button></div>
         <div class="len-grid">
           ${[['focus', 'Focus'], ['short', 'Short'], ['long', 'Long'], ['every', 'Long after']].map(([k, l]) => `<label class="field"><span>${l}</span><input type="number" min="1" max="${k === 'every' ? 12 : 180}" value="${set[k]}" data-setting-num="${k}"></label>`).join('')}
         </div>
@@ -1219,6 +1371,68 @@ function roundTop(x, y, w, h, r) {
 }
 
 /* ================= Render: Settings ================= */
+const BGS = { river: 'Mountain river', city: 'Sunny city', street: 'Evening street' };
+
+/* ---------- your own wallpapers: kept in this browser (IndexedDB), never uploaded ---------- */
+const WALLS = []; let wallsReady = false;
+const wallDB = () => new Promise((res, rej) => {
+  const r = indexedDB.open('studylab-media', 1);
+  r.onupgradeneeded = () => r.result.createObjectStore('walls', { keyPath: 'id' });
+  r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+});
+async function wallStore(mode, fn) {
+  const db = await wallDB();
+  return new Promise((res, rej) => { const tx = db.transaction('walls', mode); const req = fn(tx.objectStore('walls')); tx.oncomplete = () => res(req && req.result); tx.onerror = () => rej(tx.error); });
+}
+async function loadWalls() {
+  try {
+    const rows = (await wallStore('readonly', st => st.getAll())) || [];
+    rows.sort((a, b) => a.added - b.added).forEach(w => WALLS.push({ ...w, url: URL.createObjectURL(w.blob) }));
+  } catch (e) { /* storage unavailable: built-in pictures still work */ }
+  wallsReady = true; applyBg(); if (current === 'settings') render();
+}
+async function shrinkImage(file, max = 2400) {
+  const src = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = src; });
+    const k = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
+    const c = document.createElement('canvas'); c.width = Math.round(img.naturalWidth * k); c.height = Math.round(img.naturalHeight * k);
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    return await new Promise((res, rej) => c.toBlob(b => b ? res(b) : rej(new Error('encode')), 'image/jpeg', .86));
+  } finally { URL.revokeObjectURL(src); }
+}
+async function addWalls(files) {
+  let last = null, bad = 0;
+  for (const f of files) {
+    if (!f.type.startsWith('image/')) { bad++; continue; }
+    try {
+      const blob = await shrinkImage(f), w = { id: uid(), name: (f.name || 'Wallpaper').replace(/\.[^.]+$/, '').slice(0, 40), added: Date.now(), blob };
+      await wallStore('readwrite', st => st.put(w));
+      WALLS.push({ ...w, url: URL.createObjectURL(blob) }); last = w;
+    } catch (e) { bad++; }
+  }
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+  if (last) { S.settings.bg = 'custom:' + last.id; save(); render(); }
+  toast(last ? (bad ? 'Added, but some files could not be read' : 'Wallpaper added') : 'Could not read that picture');
+}
+async function removeWall(id) {
+  const i = WALLS.findIndex(w => w.id === id); if (i < 0) return;
+  const [w] = WALLS.splice(i, 1), wasOn = S.settings.bg === 'custom:' + id;
+  await wallStore('readwrite', st => st.delete(id)).catch(() => {});
+  if (wasOn) { S.settings.bg = 'auto'; save(); }
+  render();
+  toast('Wallpaper removed', async () => {
+    const { url, ...row } = w; await wallStore('readwrite', st => st.put(row)).catch(() => {});
+    WALLS.splice(Math.min(i, WALLS.length), 0, w); if (wasOn) { S.settings.bg = 'custom:' + id; save(); } render();
+  });
+}
+function applyBg() {
+  const v = S.settings.bg || 'auto', el = $('.bg'), custom = v.startsWith('custom:');
+  const w = custom && WALLS.find(x => 'custom:' + x.id === v);
+  const builtIn = v === 'auto' || !BGS[v] ? (S.settings.theme === 'dark' ? 'street' : 'river') : v;
+  document.documentElement.dataset.bg = w || (custom && !wallsReady) ? 'custom' : builtIn;
+  if (el) el.style.backgroundImage = w ? `url("${w.url}")` : '';
+}
 function renderSettings() {
   const st = S.settings;
   const notifState = !('Notification' in window) ? 'unsupported' : Notification.permission === 'granted' && st.notify ? 'on' : Notification.permission === 'denied' ? 'blocked' : 'off';
@@ -1228,6 +1442,19 @@ function renderSettings() {
   <div class="grid g-2" style="align-items:start">
     <div class="stack">
       <div class="card">
+        <div class="card-head"><span class="card-title">Background</span></div>
+        <div class="bg-pick">
+          ${[['auto', 'Auto', 'River by day, street at night'], ...Object.entries(BGS).map(([k, v]) => [k, v, ''])].map(([k, label, hint]) => `<button type="button" class="bgp ${(st.bg || 'auto') === k ? 'active' : ''}" data-act="set-bg" data-v="${k}" aria-pressed="${(st.bg || 'auto') === k}">
+            <span class="bgp-img ${k}"></span><strong>${label}</strong>${hint ? `<small>${hint}</small>` : ''}</button>`).join('')}
+          ${WALLS.map(w => `<div class="bgp-wrap"><button type="button" class="bgp ${st.bg === 'custom:' + w.id ? 'active' : ''}" data-act="set-bg" data-v="custom:${w.id}" aria-pressed="${st.bg === 'custom:' + w.id}">
+            <span class="bgp-img" style="background-image:url('${w.url}')"></span><strong>${esc(w.name)}</strong><small>Your wallpaper</small></button>
+            <button type="button" class="bgp-del" data-act="del-wall" data-id="${w.id}" aria-label="Remove ${esc(w.name)}" title="Remove">${ic('x')}</button></div>`).join('')}
+          <label class="bgp bgp-add"><span class="bgp-img add">${ic('plus')}</span><strong>Add your own</strong><small>Any picture from your phone or PC</small>
+            <input type="file" accept="image/*" multiple data-wall-input class="sr-only"></label>
+        </div>
+        <p class="bgp-note">Your own wallpapers stay in this browser only. They are not uploaded and not in the backup file.</p>
+      </div>
+      <div class="card">
         <div class="card-head"><span class="card-title">Pomodoro</span><button class="btn ghost sm" data-act="pomo-defaults" type="button">Reset to 25 / 5</button></div>
         ${num('focus', 'Focus', 'minutes', 1, 180)}
         ${num('short', 'Short break', 'minutes', 1, 60)}
@@ -1236,6 +1463,9 @@ function renderSettings() {
         ${sw('autoBreak', 'Auto-start breaks')}
         ${sw('autoFocus', 'Auto-start next focus')}
         <div class="setting-row"><div class="lbl"><strong>Sound</strong></div><div class="row"><button class="btn ghost sm" data-act="test-sound" type="button">Test</button><label class="switch"><input type="checkbox" data-setting-bool="sound" ${st.sound ? 'checked' : ''}><span></span></label></div></div>
+        <div class="setting-row"><div class="lbl"><strong>Alarm sound</strong></div><select class="input" style="width:130px" data-alarm-tone>${Object.entries(ALARM_TONES).map(([k, v]) => `<option value="${k}" ${(st.alarmTone || 'chime') === k ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
+        <div class="setting-row"><div class="lbl"><strong>Alarm volume</strong></div><input type="range" class="vol" min="0" max="100" step="5" value="${st.alarmVol ?? 80}" data-alarm-vol aria-label="Alarm volume"></div>
+        ${sw('alarmRepeat', 'Repeat alarm', 'Keeps ringing until you stop it')}
       </div>
       <div class="card">
         <div class="card-head"><span class="card-title">Goals</span></div>
@@ -1311,6 +1541,9 @@ document.addEventListener('click', e => {
       pomoSetPhase(a.dataset.phase); save(); render(); break;
     case 'pomo-defaults': Object.assign(S.settings, { focus: 25, short: 5, long: 15, every: 4 }); if (!S.pomo.running) pomoSetPhase(S.pomo.phase); save(); render(); toast('Back to 25 / 5 / 15'); break;
     case 'quick-log': openQuickLog(); break;
+    case 'date-view': dateView = a.dataset.v; render(); break;
+    case 'set-bg': S.settings.bg = a.dataset.v; save(); render(); break;
+    case 'del-wall': removeWall(id); break;
     case 'edit-session': { const s = S.sessions.find(x => x.id === id); if (s) openSessionModal({ title: 'Edit session', id, ...s }); break; }
     case 'del-session': {
       const i = S.sessions.findIndex(x => x.id === id); if (i < 0) break;
@@ -1348,7 +1581,16 @@ document.addEventListener('click', e => {
       calMonth = `${d.getFullYear()}-${pad(d.getMonth() + 1)}`; render(); break;
     }
     case 'ai-insights': aiInsights(a); break;
-    case 'test-sound': unlockAudio(); beep('done'); break;
+    case 'test-sound': unlockAudio(); playPhrase('done', alarmVol()); break;
+    case 'alarm-stop': stopAlarm(); break;
+    case 'open-pip': openPip(a.dataset.kind); break;
+    case 'open-full': openFocus(a.dataset.kind); break;
+    case 'fv-close': closeFocus(); break;
+    case 'fv-tab': fvKind = a.dataset.fv; updateViews(); break;
+    case 'fv-toggle': viewAction(fvKind, 'toggle'); break;
+    case 'fv-alt': viewAction(fvKind, 'alt'); break;
+    case 'fv-pip': openPip(fvKind || 'pomo'); break;
+    case 'alarm-next': stopAlarm(); if (!S.pomo.running) pomoStart(); break;
     case 'test-ai': {
       const out = $('#aiTest'); out.textContent = 'Testing…';
       gemini('Reply with exactly: OK').then(() => { out.textContent = '✓ Key works'; }).catch(err => { out.textContent = '✗ ' + err.message; });
@@ -1361,6 +1603,7 @@ document.addEventListener('click', e => {
   }
 });
 $('#bellBtn').addEventListener('click', () => go('reviews'));
+addEventListener('scroll', () => document.body.classList.toggle('scrolled', scrollY > 44), { passive: true });
 $('#themeBtn').addEventListener('click', () => { S.settings.theme = S.settings.theme === 'dark' ? 'light' : 'dark'; save(); render(); });
 $('#backupBtn').addEventListener('click', exportJSON);
 
@@ -1454,15 +1697,17 @@ function tick() {
   $('#clockTime').textContent = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
   $('#clockDate').textContent = `${now.getDate()} ${MON[now.getMonth()]}, ${DOW[now.getDay()]}`;
   // phase completion
-  if (S.pomo.running && Date.now() >= S.pomo.endTs) { pomoComplete(Date.now() - S.pomo.endTs > 60000); return; }
+  if (S.pomo.running && Date.now() >= S.pomo.endTs) { pomoComplete(Date.now() - S.pomo.endTs > 60000); updateViews(); return; }
   const sw = fmtHMS(swElapsed()), pr = fmtMS(pomoRemaining()), live = fmtHM(todayLive());
   $$('[data-live="sw"]').forEach(el => { el.textContent = sw; });
   $$('[data-live="pomo"]').forEach(el => { el.textContent = pr; });
   $$('[data-live="today-big"]').forEach(el => { el.textContent = live; });
   const tl = todayLive();
-  $$('[data-live="today-long"]:not(.counting)').forEach(el => { el.textContent = fmtLong(tl); });
+  $$('[data-live="today-long"]:not(.counting)').forEach(el => { el.innerHTML = fmtLongH(tl); });
   $$('[data-live="today-hm"]').forEach(el => { el.textContent = fmtClock(tl); });
+  $$('[data-live="today-short"]').forEach(el => { el.textContent = tl > 0 ? fmtHM(tl) : 'Not started'; });
   updateDials();
+  updateViews();
   document.title = S.sw.running ? `${sw} Study timer` : S.pomo.running ? `${pr} ${phaseName(S.pomo.phase)}` : 'StudyLab';
   if (now.getMinutes() !== lastMinute) {
     lastMinute = now.getMinutes();
@@ -1477,7 +1722,185 @@ window.addEventListener('hashchange', () => { const id = location.hash.slice(1);
 
 // boot: if a Pomodoro phase ended while the page was closed, finish it (without auto-starting the next one)
 if (S.pomo.running && Date.now() >= S.pomo.endTs) pomoComplete(true);
+
+/* ================= pop-out mini window + full-screen focus view ================= */
+const VIEW_IC = {
+  pip: '<rect x="3" y="5" width="18" height="14" rx="2.6"/><rect x="11.5" y="11" width="7" height="5.5" rx="1.2" fill="currentColor" stroke="none"/>',
+  full: '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>',
+  exitFull: '<path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/>',
+};
+const viewIc = n => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${VIEW_IC[n]}</svg>`;
+const viewBtns = kind => `<div class="view-btns"><button type="button" class="vbtn" data-act="open-pip" data-kind="${kind}" title="Small window on top of other apps" aria-label="Open in a small window">${viewIc('pip')}</button><button type="button" class="vbtn" data-act="open-full" data-kind="${kind}" title="Full screen" aria-label="Full screen">${viewIc('full')}</button></div>`;
+const VIEW_TABS = [['pomo', 'Pomodoro'], ['sw', 'Timer'], ['clock', 'Clock']];
+
+/* what each view shows right now */
+function timerView(kind) {
+  const now = new Date(), alarm = !!$('#alarm') && !$('#alarm').hidden;
+  if (kind === 'clock') return { kind, time: `${pad(now.getHours())}:${pad(now.getMinutes())}`, sec: pad(now.getSeconds()), label: now.toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' }), sub: S.sw.running ? `Timer ${fmtHMS(swElapsed())}` : S.pomo.running ? `${phaseName(S.pomo.phase)} ${fmtMS(pomoRemaining())} left` : '', p: null, running: false, alarm };
+  if (kind === 'sw') {
+    const el = swElapsed(), subj = subjOf(S.sw.subjectId);
+    return { kind, time: fmtHMS(el), label: S.sw.running ? 'Studying' : el > 0 ? 'Paused' : 'Ready', sub: S.sw.topic || (subj ? subjLabel(S.sw.subjectId, S.sw.subId) : `Today ${fmtHM(todayLive())} of ${S.settings.dailyGoal}h`),
+      p: clamp(todayLive() / (S.settings.dailyGoal * 3600), 0, 1), running: S.sw.running, alt: 'Save', altOk: el >= 1, alarm };
+  }
+  const rem = pomoRemaining(), dur = pomoPhaseDur();
+  return { kind, time: fmtMS(rem), label: phaseName(S.pomo.phase) + (S.pomo.running ? '' : rem < dur ? ', paused' : ''), sub: `${pomoCountToday()} of ${S.settings.every} sprints today`,
+    p: clamp((dur - rem) / dur, 0, 1), running: S.pomo.running, alt: 'Skip', altOk: true, alarm, phase: S.pomo.phase };
+}
+function viewAction(kind, what) {
+  unlockAudio();
+  if (what === 'toggle') { kind === 'sw' ? swToggle() : pomoToggle(); }
+  else if (what === 'alt') {
+    if (kind === 'pomo') pomoSkip();
+    else { if (fvKind) closeFocus(); try { window.focus(); } catch (e) { /* ignore */ } swStop(); }
+  } else if (what === 'stop-alarm') stopAlarm();
+  render(); updateViews();
+}
+
+/* ---- pop-out: Document Picture-in-Picture (Chrome / Edge), video PiP elsewhere ---- */
+let pipWin = null, pipKind = 'pomo', pipVideo = null, pipCanvas = null;
+const PIP_CSS = `
+*{box-sizing:border-box;margin:0}html,body{height:100%}
+body{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","Inter",system-ui,sans-serif;-webkit-font-smoothing:antialiased;color:#fff;overflow:hidden;background:#0b1a3a;user-select:none}
+.bg{position:fixed;inset:-30px;background:center/cover no-repeat;filter:blur(18px) saturate(1.4) brightness(.8);transform:scale(1.05)}
+.wrap{position:relative;height:100%;display:flex;flex-direction:column;padding:12px 14px 12px;gap:6px;background:linear-gradient(180deg,rgba(255,255,255,.12),rgba(255,255,255,.04));box-shadow:inset 0 1px 0 rgba(255,255,255,.3)}
+.top{display:flex;align-items:center;gap:8px}
+.tabs{display:flex;gap:2px;padding:3px;border-radius:12px;background:rgba(0,0,0,.25);box-shadow:inset 0 0 0 .5px rgba(255,255,255,.18)}
+.tabs button{border:0;background:transparent;color:rgba(255,255,255,.7);font:600 11.5px inherit;font-family:inherit;padding:5px 9px;border-radius:9px;cursor:pointer}
+.tabs button.on{background:rgba(255,255,255,.92);color:#111}
+.lbl{margin-left:auto;display:flex;align-items:center;gap:6px;font-size:12px;font-weight:600;color:rgba(255,255,255,.85);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dot{width:7px;height:7px;border-radius:50%;background:rgba(255,255,255,.5);flex:none}.run .dot{background:#4ade80;box-shadow:0 0 8px #4ade80}
+.brk .dot{background:#5ac8fa;box-shadow:0 0 8px #5ac8fa}
+.time{flex:1;display:flex;align-items:center;justify-content:center;font-weight:600;letter-spacing:-.03em;font-variant-numeric:tabular-nums;line-height:1;text-shadow:0 2px 18px rgba(0,0,0,.35);font-size:min(30vw,52vh)}
+.time small{font-size:.38em;opacity:.6;margin-left:.15em;font-weight:500}
+.sub{text-align:center;font-size:12px;color:rgba(255,255,255,.75);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-height:1em}
+.bar{height:4px;border-radius:9px;background:rgba(255,255,255,.18);overflow:hidden}.bar i{display:block;height:100%;border-radius:inherit;background:linear-gradient(90deg,#ffd36b,#ff9f0a);transition:width .5s}
+.brk .bar i{background:linear-gradient(90deg,#7fd1ff,#2f8cff)}
+.ctl{display:flex;justify-content:center;gap:10px;margin-top:2px}
+.ctl button,.stop{border:0;cursor:pointer;font-family:inherit;font-weight:600;font-size:13px;border-radius:999px;padding:8px 16px;color:#fff;background:rgba(255,255,255,.18);box-shadow:inset 0 1px 0 rgba(255,255,255,.35),inset 0 0 0 .5px rgba(255,255,255,.25)}
+.ctl .play{background:linear-gradient(180deg,#4b8dff,#2372f5);min-width:84px}
+.ctl button:disabled{opacity:.35;cursor:default}
+.stop{background:linear-gradient(180deg,#ff6a5b,#ff3b30);width:100%;padding:10px;font-size:14px;animation:pulse 1.4s ease-in-out infinite}
+@keyframes pulse{50%{filter:brightness(1.15)}}
+[hidden]{display:none!important}`;
+function currentBgUrl() { const m = getComputedStyle($('.bg')).backgroundImage.match(/url\("?([^")]+)"?\)/); return m ? m[1] : ''; }
+async function openPip(kind) {
+  pipKind = kind; unlockAudio();
+  if (pipWin && !pipWin.closed) { updateViews(); return; }
+  if ('documentPictureInPicture' in window) {
+    try {
+      const w = await documentPictureInPicture.requestWindow({ width: 340, height: 220 });
+      pipWin = w;
+      const d = w.document;
+      d.title = 'StudyLab';
+      const font = d.createElement('link'); font.rel = 'stylesheet'; font.href = 'https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,400..700&display=swap'; d.head.append(font);
+      const st = d.createElement('style'); st.textContent = PIP_CSS; d.head.append(st);
+      d.body.innerHTML = `<div class="bg"></div><div class="wrap" id="w"><div class="top"><div class="tabs">${VIEW_TABS.map(([k, l]) => `<button type="button" data-tab="${k}">${l}</button>`).join('')}</div><span class="lbl"><span class="dot"></span><span id="lbl"></span></span></div>
+        <div class="time" id="time"></div><div class="sub" id="sub"></div><div class="bar" id="bar"><i></i></div>
+        <div class="ctl" id="ctl"><button type="button" class="play" data-do="toggle"></button><button type="button" data-do="alt"></button></div>
+        <button type="button" class="stop" data-do="stop-alarm" hidden>Stop alarm</button></div>`;
+      d.addEventListener('click', e => {
+        const t = e.target.closest('[data-tab]'); if (t) { pipKind = t.dataset.tab; updateViews(); return; }
+        const b = e.target.closest('[data-do]'); if (b && !b.disabled) viewAction(pipKind, b.dataset.do);
+      });
+      d.addEventListener('keydown', e => { if (e.code === 'Space') { e.preventDefault(); if (!$('#alarm').hidden) stopAlarm(); else if (pipKind !== 'clock') viewAction(pipKind, 'toggle'); } });
+      w.addEventListener('pagehide', () => { pipWin = null; });
+      updateViews();
+      return;
+    } catch (e) { pipWin = null; }
+  }
+  if (document.pictureInPictureEnabled) {
+    try {
+      if (!pipCanvas) { pipCanvas = document.createElement('canvas'); pipCanvas.width = 640; pipCanvas.height = 360; }
+      drawPipCanvas();
+      if (!pipVideo) { pipVideo = document.createElement('video'); pipVideo.muted = true; pipVideo.playsInline = true; pipVideo.srcObject = pipCanvas.captureStream(4); pipVideo.addEventListener('leavepictureinpicture', () => { pipVideo.pause(); }); }
+      await pipVideo.play(); await pipVideo.requestPictureInPicture();
+      if ('mediaSession' in navigator) {
+        const ms = navigator.mediaSession;
+        ms.setActionHandler('play', () => viewAction(pipKind === 'clock' ? 'pomo' : pipKind, 'toggle'));
+        ms.setActionHandler('pause', () => viewAction(pipKind === 'clock' ? 'pomo' : pipKind, 'toggle'));
+        try { ms.setActionHandler('nexttrack', () => { const i = VIEW_TABS.findIndex(t => t[0] === pipKind); pipKind = VIEW_TABS[(i + 1) % 3][0]; updateViews(); }); } catch (e) { /* optional */ }
+      }
+      return;
+    } catch (e) { /* fall through */ }
+  }
+  toast('This browser cannot open a small window. Full screen works instead.');
+}
+function drawPipCanvas() {
+  const v = timerView(pipKind), c = pipCanvas.getContext('2d'), W = 640, H = 360;
+  const g = c.createLinearGradient(0, 0, 0, H); g.addColorStop(0, '#1d4fb8'); g.addColorStop(1, '#0b1a3a'); c.fillStyle = g; c.fillRect(0, 0, W, H);
+  c.fillStyle = 'rgba(255,255,255,.8)'; c.font = '600 26px Inter, system-ui, sans-serif'; c.textAlign = 'center'; c.fillText(v.alarm ? "Time's up" : v.label, W / 2, 66);
+  c.fillStyle = '#fff'; c.font = '600 150px Inter, system-ui, sans-serif'; c.fillText(v.time, W / 2, 230);
+  if (v.p != null) { c.fillStyle = 'rgba(255,255,255,.2)'; c.fillRect(80, 282, W - 160, 8); c.fillStyle = v.phase && v.phase !== 'focus' ? '#5ac8fa' : '#ffb13b'; c.fillRect(80, 282, (W - 160) * v.p, 8); }
+  c.fillStyle = 'rgba(255,255,255,.7)'; c.font = '500 22px Inter, system-ui, sans-serif'; c.fillText(v.sub || '', W / 2, 330);
+}
+function paintPip() {
+  if (!pipWin || pipWin.closed) return;
+  const d = pipWin.document, v = timerView(pipKind), $p = id => d.getElementById(id);
+  const bg = currentBgUrl(); const bgEl = d.querySelector('.bg'); if (bg && bgEl.dataset.u !== bg) { bgEl.style.backgroundImage = `url("${bg}")`; bgEl.dataset.u = bg; }
+  d.querySelectorAll('[data-tab]').forEach(b => b.classList.toggle('on', b.dataset.tab === pipKind));
+  const w = $p('w'); w.classList.toggle('run', v.running); w.classList.toggle('brk', v.kind === 'pomo' && v.phase !== 'focus');
+  $p('lbl').textContent = v.alarm ? "Time's up" : v.label;
+  $p('time').innerHTML = v.kind === 'clock' ? `${v.time}<small>${v.sec}</small>` : v.time;
+  $p('sub').textContent = v.sub || '';
+  $p('bar').hidden = v.p == null; if (v.p != null) $p('bar').firstElementChild.style.width = (v.p * 100) + '%';
+  const ctl = $p('ctl'); ctl.hidden = v.kind === 'clock' || v.alarm;
+  const [play, alt] = ctl.children; play.textContent = v.running ? 'Pause' : 'Start'; if (v.alt) { alt.textContent = v.alt; alt.disabled = !v.altOk; }
+  d.querySelector('.stop').hidden = !v.alarm;
+}
+
+/* ---- full-screen focus view (falls back to a full-page view where the browser has no full screen) ---- */
+let fvKind = null, wakeLock = null;
+async function openFocus(kind) {
+  fvKind = kind; unlockAudio();
+  const el = $('#focusView'); el.hidden = false; document.body.classList.add('fv-open');
+  el.append($('#alarm'));      // so the alarm still shows inside full screen
+  updateViews();
+  try { if (el.requestFullscreen && !document.fullscreenElement) await el.requestFullscreen({ navigationUI: 'hide' }); } catch (e) { /* full-page view is enough */ }
+  try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch (e) { wakeLock = null; }
+  setTimeout(() => $('#fvPlay').focus({ preventScroll: true }), 80);
+}
+function closeFocus() {
+  const el = $('#focusView'); if (el.hidden) return;
+  fvKind = null; document.body.append($('#alarm'));
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+  document.body.classList.remove('fv-open');
+  if (reduceMotion()) { el.hidden = true; return; }
+  el.classList.add('closing'); setTimeout(() => { el.hidden = true; el.classList.remove('closing'); }, 280);
+}
+document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement && fvKind) closeFocus(); });
+document.addEventListener('visibilitychange', async () => { if (fvKind && document.visibilityState === 'visible' && 'wakeLock' in navigator && !wakeLock) { try { wakeLock = await navigator.wakeLock.request('screen'); } catch (e) { /* ignore */ } } });
+document.addEventListener('keydown', e => {
+  if (!fvKind || !$('#alarm').hidden) return;
+  if (e.key === 'Escape') { e.preventDefault(); closeFocus(); }
+  else if (e.code === 'Space' && fvKind !== 'clock' && !e.target.closest('input, select, textarea')) { e.preventDefault(); e.stopImmediatePropagation(); viewAction(fvKind, 'toggle'); }
+}, true);
+function paintFocus() {
+  if (!fvKind) return;
+  const v = timerView(fvKind), el = $('#focusView');
+  const bgu = currentBgUrl(); if (el.dataset.u !== bgu) { el.dataset.u = bgu; el.style.setProperty('--fv-img', bgu ? `url("${bgu}")` : 'none'); }
+  el.classList.toggle('run', v.running); el.classList.toggle('brk', v.kind === 'pomo' && v.phase !== 'focus'); el.dataset.kind = v.kind;
+  $$('#focusView [data-fv]').forEach(b => { const on = b.dataset.fv === fvKind; b.classList.toggle('active', on); b.setAttribute('aria-selected', on); });
+  $('#fvLabel').textContent = v.label;
+  $('#fvTime').innerHTML = v.kind === 'clock' ? `${v.time}<small>${v.sec}</small>` : v.time;
+  $('#fvSub').textContent = v.sub || '';
+  $('#fvBar').hidden = v.p == null; if (v.p != null) $('#fvBar').firstElementChild.style.width = (v.p * 100) + '%';
+  $('#fvCtl').hidden = v.kind === 'clock';
+  $('#fvPlay').innerHTML = `${icf(v.running ? 'pause' : 'play')}<span>${v.running ? 'Pause' : 'Start'}</span>`;
+  if (v.alt) { $('#fvAlt').textContent = v.alt; $('#fvAlt').disabled = !v.altOk; }
+}
+function updateViews() {
+  paintFocus(); paintPip();
+  if (pipCanvas && document.pictureInPictureElement === pipVideo) drawPipCanvas();
+}
+
 render();
+loadWalls();
+document.addEventListener('change', e => {
+  if (e.target.matches('[data-alarm-tone]')) { S.settings.alarmTone = e.target.value; save(); unlockAudio(); playPhrase('done', alarmVol()); }
+  if (e.target.matches('[data-alarm-vol]')) { S.settings.alarmVol = +e.target.value; save(); unlockAudio(); playPhrase('done', alarmVol()); }
+});
+document.addEventListener('change', e => { const inp = e.target.closest('[data-wall-input]'); if (inp && inp.files.length) { addWalls([...inp.files]); inp.value = ''; } });
 
 // installable app + offline support (only when served over http/https)
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
