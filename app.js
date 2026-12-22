@@ -1763,16 +1763,16 @@ const PIP_CSS = `
 body{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","Inter",system-ui,sans-serif;-webkit-font-smoothing:antialiased;color:#fff;overflow:hidden;background:#0b1a3a;user-select:none}
 .bg{position:fixed;inset:-30px;background:center/cover no-repeat;filter:blur(18px) saturate(1.4) brightness(.8);transform:scale(1.05)}
 .wrap{position:relative;height:100%;display:flex;flex-direction:column;padding:12px 14px 12px;gap:6px;background:linear-gradient(180deg,rgba(255,255,255,.12),rgba(255,255,255,.04));box-shadow:inset 0 1px 0 rgba(255,255,255,.3)}
-.top{display:flex;align-items:center;gap:8px}
+.top{display:flex;align-items:center;justify-content:center;gap:8px}
 .tabs{display:flex;gap:2px;padding:3px;border-radius:12px;background:rgba(0,0,0,.25);box-shadow:inset 0 0 0 .5px rgba(255,255,255,.18)}
 .tabs button{border:0;background:transparent;color:rgba(255,255,255,.7);font:600 11.5px inherit;font-family:inherit;padding:5px 9px;border-radius:9px;cursor:pointer}
 .tabs button.on{background:rgba(255,255,255,.92);color:#111}
-.lbl{margin-left:auto;display:flex;align-items:center;gap:6px;font-size:12px;font-weight:600;color:rgba(255,255,255,.85);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.lbl{display:flex;align-items:center;justify-content:center;gap:6px;font-size:12px;font-weight:600;color:rgba(255,255,255,.92);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}.lbl #lbl{overflow:hidden;text-overflow:ellipsis}.lbl .sep{opacity:.5}.lbl #sub{font-weight:500;color:rgba(255,255,255,.72);overflow:hidden;text-overflow:ellipsis}
 .dot{width:7px;height:7px;border-radius:50%;background:rgba(255,255,255,.5);flex:none}.run .dot{background:#4ade80;box-shadow:0 0 8px #4ade80}
 .brk .dot{background:#5ac8fa;box-shadow:0 0 8px #5ac8fa}
-.time{flex:1;display:flex;align-items:center;justify-content:center;font-weight:600;letter-spacing:-.03em;font-variant-numeric:tabular-nums;line-height:1;text-shadow:0 2px 18px rgba(0,0,0,.35);font-size:min(30vw,52vh)}
+.time{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;overflow:hidden}.time span{font-weight:600;letter-spacing:-.03em;font-variant-numeric:tabular-nums;line-height:1;white-space:nowrap;text-shadow:0 2px 18px rgba(0,0,0,.35)}
 .time small{font-size:.38em;opacity:.6;margin-left:.15em;font-weight:500}
-.sub{text-align:center;font-size:12px;color:rgba(255,255,255,.75);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-height:1em}
+
 .bar{height:4px;border-radius:9px;background:rgba(255,255,255,.18);overflow:hidden}.bar i{display:block;height:100%;border-radius:inherit;background:linear-gradient(90deg,#ffd36b,#ff9f0a);transition:width .5s}
 .brk .bar i{background:linear-gradient(90deg,#7fd1ff,#2f8cff)}
 .ctl{display:flex;justify-content:center;gap:10px;margin-top:2px}
@@ -1794,8 +1794,8 @@ async function openPip(kind) {
       d.title = 'StudyLab';
       const font = d.createElement('link'); font.rel = 'stylesheet'; font.href = 'https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,400..700&display=swap'; d.head.append(font);
       const st = d.createElement('style'); st.textContent = PIP_CSS; d.head.append(st);
-      d.body.innerHTML = `<div class="bg"></div><div class="wrap" id="w"><div class="top"><div class="tabs">${VIEW_TABS.map(([k, l]) => `<button type="button" data-tab="${k}">${l}</button>`).join('')}</div><span class="lbl"><span class="dot"></span><span id="lbl"></span></span></div>
-        <div class="time" id="time"></div><div class="sub" id="sub"></div><div class="bar" id="bar"><i></i></div>
+      d.body.innerHTML = `<div class="bg"></div><div class="wrap" id="w"><div class="top"><div class="tabs">${VIEW_TABS.map(([k, l]) => `<button type="button" data-tab="${k}">${l}</button>`).join('')}</div></div>
+        <div class="time" id="time"><span></span></div><div class="lbl"><span class="dot"></span><span id="lbl"></span><span class="sep" id="sep">·</span><span id="sub"></span></div><div class="bar" id="bar"><i></i></div>
         <div class="ctl" id="ctl"><button type="button" class="play" data-do="toggle"></button><button type="button" data-do="alt"></button></div>
         <button type="button" class="stop" data-do="stop-alarm" hidden>Stop alarm</button></div>`;
       d.addEventListener('click', e => {
@@ -1804,6 +1804,7 @@ async function openPip(kind) {
       });
       d.addEventListener('keydown', e => { if (e.code === 'Space') { e.preventDefault(); if (!$('#alarm').hidden) stopAlarm(); else if (pipKind !== 'clock') viewAction(pipKind, 'toggle'); } });
       w.addEventListener('pagehide', () => { pipWin = null; });
+      w.addEventListener('resize', () => paintPip());
       updateViews();
       return;
     } catch (e) { pipWin = null; }
@@ -1840,8 +1841,13 @@ function paintPip() {
   d.querySelectorAll('[data-tab]').forEach(b => b.classList.toggle('on', b.dataset.tab === pipKind));
   const w = $p('w'); w.classList.toggle('run', v.running); w.classList.toggle('brk', v.kind === 'pomo' && v.phase !== 'focus');
   $p('lbl').textContent = v.alarm ? "Time's up" : v.label;
-  $p('time').innerHTML = v.kind === 'clock' ? `${v.time}<small>${v.sec}</small>` : v.time;
-  $p('sub').textContent = v.sub || '';
+  const box = $p('time'), num = box.firstElementChild;
+  num.innerHTML = v.kind === 'clock' ? `${v.time}<small>${v.sec}</small>` : v.time;
+  $p('sub').textContent = v.sub || ''; $p('sep').hidden = !v.sub;
+  // fit: as big as the box allows, never wider than the window
+  num.style.fontSize = '100px';
+  const fit = Math.min(100 * (box.clientWidth - 6) / num.scrollWidth, box.clientHeight * 0.92);
+  num.style.fontSize = Math.max(18, Math.floor(fit)) + 'px';
   $p('bar').hidden = v.p == null; if (v.p != null) $p('bar').firstElementChild.style.width = (v.p * 100) + '%';
   const ctl = $p('ctl'); ctl.hidden = v.kind === 'clock' || v.alarm;
   const [play, alt] = ctl.children; play.textContent = v.running ? 'Pause' : 'Start'; if (v.alt) { alt.textContent = v.alt; alt.disabled = !v.altOk; }

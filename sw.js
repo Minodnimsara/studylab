@@ -1,5 +1,5 @@
 /* Network-first service worker: always fresh when online, works offline from the last copy. */
-const CACHE = 'studylab-v13';
+const CACHE = 'studylab-v14';
 self.addEventListener('install', e => { self.skipWaiting(); });
 self.addEventListener('activate', e => {
   e.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim()));
