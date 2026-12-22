@@ -1,0 +1,1322 @@
+/* StudyLab — study timer, Pomodoro, study log, spaced repetition, weekly targets, progress.
+   All data lives in this browser's localStorage. No server. */
+'use strict';
+
+/* ================= helpers ================= */
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const KEY = 'studylab.v1';
+const uid = () => Math.random().toString(36).slice(2, 9) + Date.now().toString(36).slice(-4);
+const pad = n => String(n).padStart(2, '0');
+const dkey = (d = new Date()) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const parseD = k => { const [y, m, d] = k.split('-').map(Number); return new Date(y, m - 1, d); };
+const addDays = (k, n) => { const d = parseD(k); d.setDate(d.getDate() + n); return dkey(d); };
+const diffDays = (a, b) => Math.round((parseD(b) - parseD(a)) / 86400000);
+const today = () => dkey();
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const DOW = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const fmtDate = k => { const d = parseD(k); return `${DOW[d.getDay()]}, ${MON[d.getMonth()]} ${d.getDate()}`; };
+const fmtShort = k => { const d = parseD(k); return `${MON[d.getMonth()]} ${d.getDate()}`; };
+function fmtHM(sec) {
+  sec = Math.round(sec || 0);
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60);
+  if (h && m) return `${h}h ${m}m`;
+  if (h) return `${h}h`;
+  if (m) return `${m}m`;
+  return sec > 0 ? '<1m' : '0m';
+}
+const fmtHMS = sec => { sec = Math.max(0, Math.floor(sec)); return `${pad(Math.floor(sec / 3600))}:${pad(Math.floor((sec % 3600) / 60))}:${pad(sec % 60)}`; };
+const fmtMS = sec => { sec = Math.max(0, Math.ceil(sec)); return `${pad(Math.floor(sec / 60))}:${pad(sec % 60)}`; };
+const fmtH = (sec, dp = 1) => { const v = +(sec / 3600).toFixed(dp); return `${v}h`; };
+const relDay = k => { const n = diffDays(today(), k); return n === 0 ? 'today' : n === 1 ? 'tomorrow' : n === -1 ? 'yesterday' : n < 0 ? `${-n} days ago` : `in ${n} days`; };
+const timeOf = ts => { const d = new Date(ts); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+
+/* ================= state ================= */
+const DEFAULT = () => ({
+  v: 1,
+  settings: {
+    focus: 25, short: 5, long: 15, every: 4, autoBreak: true, autoFocus: false,
+    sound: true, notify: false, weekStart: 1, dailyGoal: 6,
+    intervals: [1, 3, 7, 14, 30, 60], reminderTime: '07:00',
+    theme: 'light', name: '', geminiKey: '', geminiModel: 'gemini-2.5-flash',
+  },
+  subjects: [],   // {id, name, weekly, subs:[{id, name, weekly}]}
+  sessions: [],   // {id, date, start, seconds, source:'stopwatch'|'pomodoro'|'manual', subjectId, subId, topic, notes}
+  reviews: [],    // {id, studied, base, stage, due, subjectId, subId, topic, notes, history:[], mastered}
+  sw: { running: false, startTs: 0, acc: 0, subjectId: '', subId: '', topic: '' },
+  pomo: { phase: 'focus', running: false, endTs: 0, remaining: null, count: 0, countDate: '', subjectId: '', subId: '', topic: '', addReview: true },
+  lastNotified: '',
+});
+let S = load();
+function load() {
+  const d = DEFAULT();
+  try {
+    const raw = JSON.parse(localStorage.getItem(KEY));
+    if (raw && typeof raw === 'object') {
+      return { ...d, ...raw, settings: { ...d.settings, ...(raw.settings || {}) }, sw: { ...d.sw, ...(raw.sw || {}) }, pomo: { ...d.pomo, ...(raw.pomo || {}) } };
+    }
+  } catch (e) { console.warn('Could not read saved data', e); }
+  return d;
+}
+function save() {
+  try { localStorage.setItem(KEY, JSON.stringify(S)); }
+  catch (e) { toast('Could not save: storage is full or blocked'); }
+}
+
+/* ================= lookups & aggregates ================= */
+const subjOf = id => S.subjects.find(s => s.id === id);
+const subOf = (sid, subId) => subjOf(sid)?.subs.find(x => x.id === subId);
+function subjLabel(sid, subId) {
+  const s = subjOf(sid);
+  if (!s) return 'General';
+  const sub = subOf(sid, subId);
+  return sub ? `${s.name} › ${sub.name}` : s.name;
+}
+const SRC = {
+  stopwatch: { label: 'Study timer', color: 'var(--s1)' },
+  pomodoro: { label: 'Pomodoro', color: 'var(--s2)' },
+  manual: { label: 'Manual', color: 'var(--s3)' },
+};
+function dayTotals(k) {
+  const t = { stopwatch: 0, pomodoro: 0, manual: 0, total: 0 };
+  for (const s of S.sessions) if (s.date === k) { t[s.source] = (t[s.source] || 0) + s.seconds; t.total += s.seconds; }
+  return t;
+}
+function swElapsed() { return S.sw.acc + (S.sw.running ? (Date.now() - S.sw.startTs) / 1000 : 0); }
+function pomoPhaseDur(p = S.pomo.phase) { return (p === 'focus' ? S.settings.focus : p === 'short' ? S.settings.short : S.settings.long) * 60; }
+function pomoRemaining() {
+  if (S.pomo.running) return Math.max(0, (S.pomo.endTs - Date.now()) / 1000);
+  return S.pomo.remaining ?? pomoPhaseDur();
+}
+function pomoFocusElapsed() { return S.pomo.phase === 'focus' ? pomoPhaseDur() - pomoRemaining() : 0; }
+/** Today's total including live (unsaved) timer time. */
+function todayLive() {
+  let t = dayTotals(today()).total;
+  if (S.sw.running || S.sw.acc > 0) t += swElapsed();
+  if (S.pomo.phase === 'focus' && (S.pomo.running || S.pomo.remaining != null)) t += pomoFocusElapsed();
+  return t;
+}
+function weekStartKey(k = today()) {
+  const d = parseD(k);
+  const diff = (d.getDay() - S.settings.weekStart + 7) % 7;
+  return addDays(k, -diff);
+}
+function weekSessions(ws) {
+  const we = addDays(ws, 6);
+  return S.sessions.filter(s => s.date >= ws && s.date <= we);
+}
+function weekProgress(ws) {
+  const list = weekSessions(ws);
+  return S.subjects.map(sj => {
+    const mine = list.filter(s => s.subjectId === sj.id);
+    const done = mine.reduce((a, s) => a + s.seconds, 0);
+    const subs = sj.subs.map(sb => ({ ...sb, done: mine.filter(s => s.subId === sb.id).reduce((a, s) => a + s.seconds, 0) }));
+    const general = mine.filter(s => !s.subId || !sj.subs.some(sb => sb.id === s.subId)).reduce((a, s) => a + s.seconds, 0);
+    return { ...sj, done, subs, general };
+  });
+}
+function streak() {
+  let n = 0, k = today();
+  if (dayTotals(k).total === 0) k = addDays(k, -1); // today not started yet doesn't break the streak
+  while (dayTotals(k).total > 0) { n++; k = addDays(k, -1); }
+  return n;
+}
+const reviewsDue = () => S.reviews.filter(r => !r.mastered && r.due <= today()).sort((a, b) => a.due.localeCompare(b.due));
+
+/* ================= sessions & reviews (mutations) ================= */
+function addSession({ date, start, seconds, source, subjectId = '', subId = '', topic = '', notes = '' }, addToReview = false) {
+  seconds = Math.round(seconds);
+  if (seconds < 1) return null;
+  const s = { id: uid(), date: date || dkey(new Date(start || Date.now())), start: start || Date.now(), seconds, source, subjectId, subId, topic: topic.trim(), notes: notes.trim() };
+  S.sessions.push(s);
+  if (addToReview && s.topic) addReview({ studied: s.date, subjectId, subId, topic: s.topic, notes: s.notes });
+  save();
+  return s;
+}
+function addReview({ studied, subjectId = '', subId = '', topic, notes = '' }) {
+  topic = (topic || '').trim();
+  if (!topic) return null;
+  const dup = S.reviews.find(r => r.studied === studied && r.subjectId === subjectId && r.topic.toLowerCase() === topic.toLowerCase());
+  if (dup) { if (notes && !dup.notes.includes(notes)) dup.notes = (dup.notes ? dup.notes + '\n' : '') + notes; return dup; }
+  const iv = S.settings.intervals;
+  const r = { id: uid(), studied, base: studied, stage: 0, due: maxKey(addDays(studied, iv[0]), today()), subjectId, subId, topic, notes, history: [], mastered: false };
+  S.reviews.push(r);
+  return r;
+}
+const maxKey = (a, b) => (a > b ? a : b);
+function reviewResult(id, ok) {
+  const r = S.reviews.find(x => x.id === id); if (!r) return;
+  const iv = S.settings.intervals, t = today();
+  r.history.push({ date: t, ok });
+  if (ok) {
+    r.stage++;
+    if (r.stage >= iv.length) { r.mastered = true; toast(`“${r.topic}” mastered`); }
+    else r.due = maxKey(addDays(r.base, iv[r.stage]), addDays(t, 1));
+  } else {
+    r.stage = 0; r.base = t; r.due = addDays(t, iv[0]);
+  }
+  save(); render();
+}
+
+/* ================= timers ================= */
+function swStart() {
+  if (S.sw.running) return;
+  S.sw.running = true; S.sw.startTs = Date.now(); save(); render();
+}
+function swPause() {
+  if (!S.sw.running) return;
+  S.sw.acc += (Date.now() - S.sw.startTs) / 1000; S.sw.running = false; save(); render();
+}
+function swToggle() { S.sw.running ? swPause() : swStart(); }
+function swStop() {
+  const total = swElapsed();
+  if (total < 5) { swReset(); toast('Timer reset'); return; }
+  const startTs = S.sw.running ? S.sw.startTs - S.sw.acc * 1000 : Date.now() - total * 1000;
+  if (S.sw.running) swPause();
+  openSessionModal({ title: 'Save study session', seconds: total, date: dkey(new Date(startTs)), start: startTs, source: 'stopwatch', subjectId: S.sw.subjectId, subId: S.sw.subId, topic: S.sw.topic, addReview: true, onSaved: () => swReset(true) });
+}
+function swReset(silent) { S.sw.running = false; S.sw.acc = 0; S.sw.startTs = 0; save(); if (!silent) render(); }
+
+function pomoStart() {
+  if (S.pomo.running) return;
+  const rem = S.pomo.remaining ?? pomoPhaseDur();
+  S.pomo.running = true; S.pomo.endTs = Date.now() + rem * 1000; S.pomo.remaining = rem;
+  unlockAudio(); save(); render();
+}
+function pomoPause() {
+  if (!S.pomo.running) return;
+  S.pomo.remaining = pomoRemaining(); S.pomo.running = false; save(); render();
+}
+function pomoToggle() { S.pomo.running ? pomoPause() : pomoStart(); }
+function pomoLogFocus(seconds, endTs = Date.now()) {
+  if (seconds < 60) return null;
+  return addSession({ start: endTs - seconds * 1000, seconds, source: 'pomodoro', subjectId: S.pomo.subjectId, subId: S.pomo.subId, topic: S.pomo.topic }, S.pomo.addReview);
+}
+function pomoSetPhase(p, autoStart = false, startAt = Date.now()) {
+  S.pomo.phase = p; S.pomo.remaining = pomoPhaseDur(p); S.pomo.running = false; S.pomo.endTs = 0;
+  if (autoStart) { S.pomo.running = true; S.pomo.endTs = startAt + S.pomo.remaining * 1000; }
+}
+function pomoCountToday() {
+  if (S.pomo.countDate !== today()) { S.pomo.countDate = today(); S.pomo.count = 0; }
+  return S.pomo.count;
+}
+function pomoComplete(late = false) {
+  const endTs = S.pomo.endTs || Date.now();
+  const was = S.pomo.phase;
+  if (was === 'focus') {
+    pomoLogFocus(pomoPhaseDur('focus'), endTs);
+    pomoCountToday(); S.pomo.count++;
+    const next = S.pomo.count % S.settings.every === 0 ? 'long' : 'short';
+    pomoSetPhase(next, S.settings.autoBreak && !late, endTs);
+    notify('Focus session complete', `Time for a ${next === 'long' ? 'long' : 'short'} break (${pomoPhaseDur(next) / 60} min).`);
+    toast(`Focus session saved: ${fmtHM(pomoPhaseDur('focus'))}`);
+  } else {
+    pomoSetPhase('focus', S.settings.autoFocus && !late, endTs);
+    notify('Break is over', 'Ready for the next focus session?');
+    toast('Break over');
+  }
+  beep(was === 'focus' ? 'done' : 'break');
+  save(); render();
+}
+function pomoSkip() {
+  if (S.pomo.phase === 'focus') {
+    const el = pomoFocusElapsed();
+    if (el >= 60) { pomoLogFocus(el); toast(`Logged ${fmtHM(el)} of focus`); }
+    pomoCountToday(); S.pomo.count++;
+    pomoSetPhase(S.pomo.count % S.settings.every === 0 ? 'long' : 'short');
+  } else pomoSetPhase('focus');
+  save(); render();
+}
+function pomoReset() {
+  if (S.pomo.phase === 'focus') {
+    const el = pomoFocusElapsed();
+    if (el >= 60) { pomoLogFocus(el); toast(`Logged ${fmtHM(el)} of focus`); }
+  }
+  pomoSetPhase(S.pomo.phase); save(); render();
+}
+
+/* ================= sound & notifications ================= */
+let actx;
+function unlockAudio() { try { actx = actx || new (window.AudioContext || window.webkitAudioContext)(); if (actx.state === 'suspended') actx.resume(); } catch (e) { /* no audio */ } }
+function beep(kind = 'done') {
+  if (!S.settings.sound) return;
+  try {
+    unlockAudio();
+    const t = actx.currentTime;
+    const notes = kind === 'done' ? [784, 988, 1175] : kind === 'break' ? [1175, 988, 784] : [880];
+    notes.forEach((f, i) => {
+      const o = actx.createOscillator(), g = actx.createGain();
+      o.type = 'sine'; o.frequency.value = f;
+      const st = t + i * 0.22;
+      g.gain.setValueAtTime(0.0001, st);
+      g.gain.exponentialRampToValueAtTime(0.28, st + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, st + 0.38);
+      o.connect(g).connect(actx.destination); o.start(st); o.stop(st + 0.4);
+    });
+  } catch (e) { /* ignore */ }
+}
+function canNotify() { return 'Notification' in window && Notification.permission === 'granted' && S.settings.notify; }
+function notify(title, body) {
+  if (!canNotify()) return;
+  try { const n = new Notification(title, { body, icon: 'icon.svg', tag: title }); n.onclick = () => { window.focus(); n.close(); }; } catch (e) { /* ignore */ }
+}
+async function enableNotifications() {
+  if (!('Notification' in window)) { toast('This browser does not support notifications'); return; }
+  const p = await Notification.requestPermission();
+  S.settings.notify = p === 'granted'; save(); render();
+  if (p === 'granted') { notify('Notifications on', 'You will get Pomodoro alerts and your morning review list.'); }
+  else toast('Notifications were blocked — allow them in your browser site settings');
+}
+/** Morning reminder: once a day after the reminder time, while the site is open. */
+function checkMorningReminder() {
+  const t = today();
+  if (S.lastNotified === t) return;
+  const [hh, mm] = (S.settings.reminderTime || '07:00').split(':').map(Number);
+  const now = new Date();
+  if (now.getHours() * 60 + now.getMinutes() < hh * 60 + mm) return;
+  const due = reviewsDue();
+  S.lastNotified = t; save();
+  if (!due.length) return;
+  notify(`${due.length} topic${due.length > 1 ? 's' : ''} to recall today`, due.slice(0, 5).map(r => '- ' + r.topic).join('\n') + (due.length > 5 ? `\n+${due.length - 5} more` : ''));
+}
+
+/* ================= Gemini (optional) ================= */
+async function gemini(prompt) {
+  const { geminiKey: key, geminiModel: model } = S.settings;
+  if (!key) throw new Error('Add your Gemini API key in Settings → AI assistant first.');
+  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model || 'gemini-2.5-flash')}:generateContent`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+    body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: prompt }] }] }),
+  });
+  const j = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(j?.error?.message || `Request failed (${res.status})`);
+  const txt = j?.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('') || '';
+  if (!txt) throw new Error('Gemini returned an empty answer.');
+  return txt;
+}
+/** Tiny, safe markdown → HTML (escaped first). */
+function md(src) {
+  const lines = esc(src).split('\n');
+  let html = '', inList = false;
+  const inline = s => s.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>').replace(/(^|[^*])\*(?!\s)(.+?)\*/g, '$1<em>$2</em>').replace(/`(.+?)`/g, '<code>$1</code>');
+  for (let l of lines) {
+    const m = l.match(/^\s*(?:[-*•]|\d+[.)])\s+(.*)/);
+    if (m) { if (!inList) { html += '<ul>'; inList = true; } html += `<li>${inline(m[1])}</li>`; continue; }
+    if (inList) { html += '</ul>'; inList = false; }
+    const h = l.match(/^#{1,4}\s+(.*)/);
+    if (h) html += `<p><strong>${inline(h[1])}</strong></p>`;
+    else if (l.trim()) html += `<p>${inline(l)}</p>`;
+  }
+  if (inList) html += '</ul>';
+  return html;
+}
+async function aiQuiz(reviewId) {
+  const r = S.reviews.find(x => x.id === reviewId); if (!r) return;
+  openModal({ title: `Recall quiz: ${r.topic}`, body: `<div class="ai-out" id="aiOut"><p>Thinking…</p></div>`, wide: true, footer: `<button type="button" class="btn" data-close>Close</button>` });
+  try {
+    const txt = await gemini(`You are a study coach using active recall. Create 5 short recall questions for a student reviewing the topic "${r.topic}" (subject: ${subjLabel(r.subjectId, r.subId)}).${r.notes ? ` The student's notes: """${r.notes}"""` : ''}
+Format each as:
+**Q1.** question
+- Answer: short answer
+Keep answers to one or two sentences. End with one tip for remembering this topic.`);
+    const out = $('#aiOut'); if (out) out.innerHTML = md(txt);
+  } catch (e) { const out = $('#aiOut'); if (out) out.innerHTML = `<p class="overdue">${esc(e.message)}</p>`; }
+}
+async function aiInsights(btn) {
+  const out = $('#aiInsightOut'); if (!out) return;
+  out.hidden = false; out.innerHTML = '<p>Analysing your last 14 days…</p>'; btn.disabled = true;
+  const days = [];
+  for (let i = 13; i >= 0; i--) { const k = addDays(today(), -i); days.push(`${k} (${DOW[parseD(k).getDay()]}): ${(dayTotals(k).total / 3600).toFixed(2)}h`); }
+  const wp = weekProgress(weekStartKey());
+  const targets = wp.map(s => `${s.name}: ${(s.done / 3600).toFixed(1)}h of ${s.weekly}h` + (s.subs.length ? ' [' + s.subs.map(b => `${b.name} ${(b.done / 3600).toFixed(1)}/${b.weekly}h`).join(', ') + ']' : '')).join('\n') || 'No subjects set';
+  const dueCount = reviewsDue().length;
+  try {
+    const txt = await gemini(`You are a friendly, practical study coach. Here is a student's study data.
+Daily goal: ${S.settings.dailyGoal}h. Study streak: ${streak()} days. Reviews due today: ${dueCount}.
+Daily study time (last 14 days):
+${days.join('\n')}
+This week's subject targets (week started ${weekStartKey()}, today is ${today()}):
+${targets}
+Give: 1) a two-sentence summary of how they're doing, 2) 3-4 specific, actionable suggestions (which subject to prioritise and how many hours per remaining day to hit the weekly targets), 3) one short motivating line. Use short bullet points.`);
+    out.innerHTML = md(txt);
+  } catch (e) { out.innerHTML = `<p class="overdue">${esc(e.message)}</p>`; }
+  btn.disabled = false;
+}
+
+/* ================= UI primitives ================= */
+let toastTimer;
+function toast(msg, undo) {
+  const t = $('#toast');
+  t.innerHTML = `<span>${esc(msg)}</span>${undo ? '<button type="button" class="toast-undo">Undo</button>' : ''}`;
+  t.classList.toggle('has-action', !!undo);
+  t.classList.add('show');
+  if (undo) t.querySelector('.toast-undo').onclick = () => { undo(); t.classList.remove('show'); };
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('show'), undo ? 6000 : 2600);
+}
+let modalSubmit = null;
+function openModal({ title, body, footer = '', onSubmit = null, wide = false }) {
+  $('#modalTitle').textContent = title;
+  $('#modalBody').innerHTML = body;
+  $('#modalFoot').innerHTML = footer;
+  $('#modalForm').classList.toggle('wide', wide);
+  modalSubmit = onSubmit;
+  $('#modal').hidden = false;
+  const first = $('#modalBody input:not([type=checkbox]), #modalBody select, #modalBody textarea');
+  if (first && matchMedia('(hover: hover) and (pointer: fine)').matches) setTimeout(() => first.focus(), 30);
+}
+function closeModal() { $('#modal').hidden = true; modalSubmit = null; $('#modalBody').innerHTML = ''; }
+$('#modalForm').addEventListener('submit', e => {
+  e.preventDefault();
+  if (modalSubmit) { const keep = modalSubmit(new FormData(e.target), e.target); if (keep !== true) closeModal(); }
+});
+$('#modal').addEventListener('click', e => { if (e.target.id === 'modal' || e.target.closest('[data-close]')) closeModal(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('#modal').hidden) closeModal(); });
+
+function ring(pct, size = 92, stroke = 9, label = '', sub = '') {
+  const r = (size - stroke) / 2, c = 2 * Math.PI * r, p = clamp(pct, 0, 1);
+  return `<div class="ring ${pct >= 1 ? 'done' : ''}" style="width:${size}px;height:${size}px">
+    <svg width="${size}" height="${size}"><circle class="ring-track" cx="${size / 2}" cy="${size / 2}" r="${r}" fill="none" stroke-width="${stroke}"/>
+    <circle class="ring-fill" cx="${size / 2}" cy="${size / 2}" r="${r}" fill="none" stroke-width="${stroke}" stroke-linecap="round" stroke-dasharray="${c}" stroke-dashoffset="${c * (1 - p)}"/></svg>
+    <div class="ring-label"><strong>${label}</strong>${sub ? `<small>${sub}</small>` : ''}</div></div>`;
+}
+const bar = (pct, cls = '') => `<div class="bar ${cls} ${pct >= 1 ? 'done' : ''}"><i style="width:${clamp(pct, 0, 1) * 100}%"></i></div>`;
+
+/** Subject + subcategory <select> pair. Changing the subject repopulates the subcategory list. */
+function subjectFields(prefix, subjectId = '', subId = '', labels = true) {
+  const sOpts = `<option value="">General (no subject)</option>` + S.subjects.map(s => `<option value="${s.id}" ${s.id === subjectId ? 'selected' : ''}>${esc(s.name)}</option>`).join('');
+  return `<label class="field"><span>${labels ? 'Subject' : ''}</span><select name="${prefix}subject" data-subject-select="${prefix}">${sOpts}</select></label>
+  <label class="field"><span>${labels ? 'Sub-category' : ''}</span><select name="${prefix}sub" data-sub-select="${prefix}">${subOptions(subjectId, subId)}</select></label>`;
+}
+function subOptions(subjectId, subId = '') {
+  const s = subjOf(subjectId);
+  if (!s || !s.subs.length) return `<option value="">—</option>`;
+  return `<option value="">General ${esc(s.name)}</option>` + s.subs.map(b => `<option value="${b.id}" ${b.id === subId ? 'selected' : ''}>${esc(b.name)}</option>`).join('');
+}
+document.addEventListener('change', e => {
+  const sel = e.target.closest('[data-subject-select]');
+  if (sel) {
+    const p = sel.dataset.subjectSelect;
+    const subSel = sel.closest('form, .card, section, .modal')?.querySelector(`[data-sub-select="${p}"]`);
+    if (subSel) subSel.innerHTML = subOptions(sel.value);
+  }
+});
+
+/* ================= Tooltip ================= */
+const tip = $('#tooltip');
+function showTip(html, x, y) {
+  tip.innerHTML = html; tip.hidden = false;
+  const w = tip.offsetWidth, h = tip.offsetHeight;
+  let left = x + 14, top = y - h - 12;
+  if (left + w > innerWidth - 8) left = x - w - 14;
+  if (top < 8) top = y + 16;
+  tip.style.left = left + 'px'; tip.style.top = top + 'px';
+}
+const hideTip = () => { tip.hidden = true; };
+function dayTipHTML(k) {
+  const t = dayTotals(k);
+  const rows = ['stopwatch', 'pomodoro', 'manual'].map(s => `<div class="tt-row"><span><i style="background:${SRC[s].color}"></i>${SRC[s].label}</span><strong>${fmtHM(t[s])}</strong></div>`).join('');
+  return `<div class="tt-title">${fmtDate(k)}</div>${rows}<div class="tt-row tt-total"><span>Total</span><strong>${fmtHM(t.total)}</strong></div>`;
+}
+document.addEventListener('mousemove', e => {
+  const el = e.target.closest('[data-tip-day]');
+  if (el) showTip(dayTipHTML(el.dataset.tipDay), e.clientX, e.clientY);
+  else if (!tip.hidden) hideTip();
+});
+
+/* ================= Navigation ================= */
+const ICONS = {
+  home: '<path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>',
+  timer: '<circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2.5M9 2h6"/>',
+  pomo: '<path d="M12 7c-4.5 0-8 3-8 7s3.5 7 8 7 8-3 8-7-3.5-7-8-7z"/><path d="M12 7c0-2 1-3.5 3-4M9 4.5c1 .6 2 1.5 3 2.5"/>',
+  log: '<path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8z"/><path d="M14 3v5h5M9 13h6M9 17h4"/>',
+  reviews: '<path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5M12 8v4l3 2"/>',
+  targets: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/>',
+  progress: '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
+  settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
+};
+const TABS = [
+  { id: 'home', label: 'Home', title: () => greet(), sub: fmtDate(today()) },
+  { id: 'timer', label: 'Study Timer', title: () => 'Study Timer', sub: 'Stop to save a session to your log' },
+  { id: 'pomo', label: 'Pomodoro', title: () => 'Pomodoro', sub: 'Focus in sprints, rest in between' },
+  { id: 'log', label: 'Study Log', title: () => 'Study Log', sub: 'What you studied, day by day' },
+  { id: 'reviews', label: 'Reviews', title: () => 'Reviews', sub: 'Recall topics on the right days' },
+  { id: 'targets', label: 'Weekly Targets', title: () => 'Weekly Targets', sub: 'Hours per subject, every week' },
+  { id: 'progress', label: 'Progress', title: () => 'Progress', sub: 'Your daily study record' },
+  { id: 'settings', label: 'Settings', title: () => 'Settings', sub: '' },
+];
+function greet() {
+  const h = new Date().getHours();
+  const g = h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening';
+  return S.settings.name ? `${g}, ${S.settings.name}` : g;
+}
+let current = (location.hash || '#home').slice(1);
+if (!TABS.some(t => t.id === current)) current = 'home';
+let lastTimerTab = 'timer';
+function go(id) { if (!TABS.some(t => t.id === id)) return; if (!$('#modal').hidden) closeModal(); if (id === 'timer' || id === 'pomo') lastTimerTab = id; current = id; history.replaceState(null, '', '#' + id); render(); window.scrollTo({ top: 0, behavior: 'smooth' }); }
+function renderNav() {
+  const due = reviewsDue().length;
+  $('#nav').innerHTML = TABS.map(t => `<button type="button" data-go="${t.id}" class="${t.id === current ? 'active' : ''}" ${t.id === current ? 'aria-current="page"' : ''}>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${ICONS[t.id]}</svg>
+    <span class="lbl">${t.label}</span>${t.id === 'reviews' && due ? `<span class="count">${due}</span>` : ''}</button>`).join('');
+  $('#tabbar').innerHTML = TABBAR.map(t => { const on = t.match.includes(current); return `<button type="button" data-tab="${t.id}" class="${on ? 'active' : ''}" ${on ? 'aria-current="page"' : ''}>
+    <span class="tb-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${ICONS[t.icon]}</svg>${t.id === 'reviews' && due ? '<i class="tb-dot"></i>' : ''}</span>
+    <span>${t.label}</span></button>`; }).join('');
+}
+const TABBAR = [
+  { id: 'home', icon: 'home', label: 'Home', match: ['home'] },
+  { id: 'timer', icon: 'timer', label: 'Timer', match: ['timer', 'pomo'] },
+  { id: 'log', icon: 'log', label: 'Log', match: ['log'] },
+  { id: 'reviews', icon: 'reviews', label: 'Reviews', match: ['reviews'] },
+  { id: 'more', icon: 'more', label: 'More', match: ['targets', 'progress', 'settings'] },
+];
+ICONS.more = '<circle cx="5" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="19" cy="12" r="1.4"/>';
+$('#tabbar').addEventListener('click', e => {
+  const b = e.target.closest('[data-tab]'); if (!b) return;
+  const id = b.dataset.tab;
+  if (id === 'more') openMoreSheet();
+  else if (id === 'timer') go(S.pomo.running ? 'pomo' : S.sw.running ? 'timer' : lastTimerTab);
+  else go(id);
+});
+function openMoreSheet() {
+  const row = (id, label, hint) => `<button type="button" class="sheet-row ${current === id ? 'active' : ''}" data-go="${id}">
+    <span class="sr-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${ICONS[id]}</svg></span>
+    <span class="sr-txt"><strong>${label}</strong><small>${hint}</small></span>${ic('right')}</button>`;
+  openModal({ title: 'More', body: `<div class="sheet-list">${row('targets', 'Weekly targets', 'Hours per subject this week')}${row('progress', 'Progress', 'Charts and study history')}${row('settings', 'Settings', 'Timers, reminders, AI, backup')}</div>` });
+}
+
+/* ================= Icons ================= */
+const IC = {
+  arrow: '<path d="M7 17 17 7M8 7h9v9"/>',
+  play: '<path d="M7 4.5v15l13-7.5z"/>',
+  pause: '<path d="M6.5 4h4v16h-4zM13.5 4h4v16h-4z"/>',
+  stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
+  x: '<path d="M6 6l12 12M18 6 6 18"/>',
+  reset: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>',
+  skip: '<path d="M5 5l10 7-10 7zM19 5v14"/>',
+  edit: '<path d="M4 20h4L19 9l-4-4L4 16z"/>',
+  trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>',
+  left: '<path d="m15 6-6 6 6 6"/>',
+  right: '<path d="m9 6 6 6-6 6"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  later: '<path d="M5 12h13M13 6l6 6-6 6"/>',
+  spark: '<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/>',
+  down: '<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>',
+};
+const ic = n => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${IC[n]}</svg>`;
+const icf = n => `<svg class="i fill" viewBox="0 0 24 24" aria-hidden="true">${IC[n]}</svg>`;
+const goBtn = (tab, label) => `<button class="icon-btn" data-go="${tab}" type="button" aria-label="${label}" title="${label}">${ic('arrow')}</button>`;
+
+/* ================= Render: shell ================= */
+function render() {
+  document.documentElement.dataset.theme = S.settings.theme;
+  renderNav();
+  const t = TABS.find(x => x.id === current);
+  $('#pageTitle').textContent = t.title();
+  $('#pageSub').textContent = t.sub;
+  $$('.tab').forEach(sec => { sec.hidden = sec.dataset.tab !== current; });
+  const due = reviewsDue().length;
+  $('#bellBadge').hidden = !due;
+  ({ home: renderHome, timer: renderTimer, pomo: renderPomo, log: renderLog, reviews: renderReviews, targets: renderTargets, progress: renderProgress, settings: renderSettings })[current]();
+  renderSide();
+  tick();
+}
+function renderSide() {
+  let html = '';
+  if (S.sw.running || S.sw.acc > 0) {
+    html = `<div class="sw-head"><span class="status ${S.sw.running ? 'on' : ''}" style="color:${S.sw.running ? 'var(--s1)' : ''}"><span class="dot"></span></span>Study timer</div>
+      <div class="sw-time" data-live="sw">${fmtHMS(swElapsed())}</div>
+      <div class="row"><button class="btn sm" data-act="sw-toggle" type="button">${S.sw.running ? 'Pause' : 'Resume'}</button><button class="btn ghost sm" data-go="timer" type="button">Open</button></div>`;
+  } else if (S.pomo.running || (S.pomo.remaining != null && S.pomo.remaining < pomoPhaseDur())) {
+    html = `<div class="sw-head">${phaseName(S.pomo.phase)}</div>
+      <div class="sw-time" data-live="pomo">${fmtMS(pomoRemaining())}</div>
+      <div class="row"><button class="btn sm" data-act="pomo-toggle" type="button">${S.pomo.running ? 'Pause' : 'Resume'}</button><button class="btn ghost sm" data-go="pomo" type="button">Open</button></div>`;
+  }
+  $('#sideWidget').innerHTML = html;
+  // mobile mini player (shown above the tab bar while a timer runs elsewhere)
+  const swOn = S.sw.running || S.sw.acc > 0;
+  const pOn = S.pomo.running || (S.pomo.remaining != null && S.pomo.remaining < pomoPhaseDur());
+  let mp = '';
+  if (swOn && current !== 'timer') mp = `<button class="mp-main" data-go="timer" type="button"><span class="mp-lbl">${S.sw.running ? 'Studying' : 'Paused'}</span><strong data-live="sw">${fmtHMS(swElapsed())}</strong></button>
+    <button class="mp-btn" data-act="sw-toggle" type="button" aria-label="${S.sw.running ? 'Pause' : 'Resume'}">${icf(S.sw.running ? 'pause' : 'play')}</button>`;
+  else if (pOn && current !== 'pomo') mp = `<button class="mp-main" data-go="pomo" type="button"><span class="mp-lbl">${phaseName(S.pomo.phase)}${S.pomo.running ? '' : ', paused'}</span><strong data-live="pomo">${fmtMS(pomoRemaining())}</strong></button>
+    <button class="mp-btn" data-act="pomo-toggle" type="button" aria-label="${S.pomo.running ? 'Pause' : 'Resume'}">${icf(S.pomo.running ? 'pause' : 'play')}</button>`;
+  $('#miniPlayer').innerHTML = mp; $('#miniPlayer').hidden = !mp;
+  document.body.classList.toggle('has-mp', !!mp);
+}
+const timerSeg = () => `<div class="seg" role="tablist"><button type="button" role="tab" class="${current === 'timer' ? 'active' : ''}" aria-selected="${current === 'timer'}" data-go="timer">Stopwatch</button><button type="button" role="tab" class="${current === 'pomo' ? 'active' : ''}" aria-selected="${current === 'pomo'}" data-go="pomo">Pomodoro</button></div>`;
+const phaseName = p => (p === 'focus' ? 'Focus' : p === 'short' ? 'Short break' : 'Long break');
+
+/* ================= Render: Home ================= */
+let homeIntro = true;
+function renderHome() {
+  setTimeout(() => { homeIntro = false; }, 0);
+  const t = today();
+  const goal = S.settings.dailyGoal * 3600;
+  const ws = weekStartKey();
+  const wp = weekProgress(ws);
+  const wDone = wp.reduce((a, s) => a + s.done, 0), wTarget = wp.reduce((a, s) => a + s.weekly * 3600, 0);
+  const due = reviewsDue();
+  const days = []; for (let i = 6; i >= 0; i--) days.push(addDays(t, -i));
+  const live = todayLive();
+  const vals = days.map(k => (k === t ? live : dayTotals(k).total));
+  const maxV = Math.max(goal, ...vals, 3600);
+  const thisWeek = sumRange(ws, t), lastWeek = sumRange(addDays(ws, -7), addDays(t, -7));
+  const td = parseD(t);
+  const lmEnd = new Date(td.getFullYear(), td.getMonth(), 0).getDate();
+  const thisMonth = sumRange(t.slice(0, 8) + '01', t);
+  const lastMonth = sumRange(dkey(new Date(td.getFullYear(), td.getMonth() - 1, 1)), dkey(new Date(td.getFullYear(), td.getMonth() - 1, Math.min(td.getDate(), lmEnd))));
+  const chg = (a, b) => { const p = b > 0 ? Math.round(((a - b) / b) * 100) : a > 0 ? 100 : 0; return `<span class="chg ${p < 0 ? 'down' : ''}">${p > 0 ? '+' : ''}${p}%</span>`; };
+  const recent = [...S.sessions].sort((a, b) => b.start - a.start).slice(0, 5);
+
+  $('#tab-home').innerHTML = `
+  <div class="grid g-3 home-top">
+    <div class="card">
+      <div class="card-head"><span class="card-title">Today</span>${goBtn('progress', 'Open progress')}</div>
+      <div class="big-num" data-live="today-big">${fmtHM(live)}</div>
+      <div class="mt-16">${bar(live / goal)}</div>
+      <div class="row between mt-8 card-sub"><span>Goal ${S.settings.dailyGoal}h</span><span>${streak()} day streak</span></div>
+      <div class="quick mt-16">${S.sw.running || S.sw.acc > 0 ? `<button class="btn" data-go="timer" type="button">Open timer</button>` : `<button class="btn" data-act="sw-start-go" type="button">${icf('play')}Start timer</button>`}
+        ${S.pomo.running ? `<button class="btn ghost" data-go="pomo" type="button">Open focus</button>` : `<button class="btn ghost" data-act="pomo-start-go" type="button">Focus ${S.settings.focus}m</button>`}</div>
+    </div>
+    <div class="card lime">
+      <div class="card-head"><span class="card-title">This week</span><span class="card-sub">${fmtShort(ws)} – ${fmtShort(addDays(ws, 6))}</span></div>
+      ${wTarget ? `<div class="row wk" style="gap:16px">${ring(wDone / wTarget, 76, 7, Math.round((wDone / wTarget) * 100) + '%')}
+        <div><div class="big-num" style="font-size:30px">${fmtH(wDone)}</div><div class="card-sub mt-8">of ${fmtH(wTarget, 0)}, ${fmtH(Math.max(0, wTarget - wDone))} to go</div></div></div>`
+        : `<p class="card-sub">Set weekly hour targets for your subjects.</p><button class="btn sm mt-16" data-go="targets" type="button">Set targets</button>`}
+    </div>
+    <div class="card clickable" data-go="reviews">
+      <div class="card-head"><span class="card-title">Recall today</span><span class="card-sub">${due.length ? due.length + ' topic' + (due.length > 1 ? 's' : '') : ''}</span></div>
+      ${due.length ? `<div class="num-list">${due.slice(0, 3).map(r => `<div class="ni"><span>${esc(r.topic)}</span></div>`).join('')}${due.length > 3 ? `<div class="card-sub">+${due.length - 3} more</div>` : ''}</div>`
+        : `<p class="card-sub">Nothing due. Topics you log come back here on day ${S.settings.intervals.slice(0, 3).join(', ')}…</p>`}
+    </div>
+  </div>
+
+  <div class="card black mt-16">
+    <div class="card-head"><span class="card-title">Last 7 days</span><span class="card-sub">Goal ${S.settings.dailyGoal}h</span></div>
+    <div class="chart-split">
+      <div class="mini-bars-wrap"><div class="mini-bars ${homeIntro ? 'intro' : ''}">
+        ${days.map((k, i) => `<div class="mb ${k === t ? 'today' : ''} ${vals[i] === 0 ? 'empty' : ''}" data-tip-day="${k}" style="--i:${i}"><div class="ba"><div class="pillbar" style="height:${Math.max(4, (vals[i] / maxV) * 100)}%"></div></div><span>${DOW[parseD(k).getDay()].slice(0, 2)}</span></div>`).join('')}
+        <div class="goal-line" style="bottom:calc(24px + (100% - 24px) * ${(goal / maxV).toFixed(4)})"></div>
+      </div></div>
+      <div class="delta-stack">
+        <div class="delta"><div class="val">${fmtHM(thisWeek)}</div><div class="lbl">this week${chg(thisWeek, lastWeek)}</div></div>
+        <div class="delta"><div class="val">${fmtHM(thisMonth)}</div><div class="lbl">this month${chg(thisMonth, lastMonth)}</div></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="grid g-2 mt-16">
+    <div class="card">
+      <div class="card-head"><span class="card-title">Recent</span><button class="btn ghost sm" data-act="quick-log" type="button">${ic('plus')}Log study</button></div>
+      ${recent.length ? `<div class="list">${recent.map(s => sessionRow(s)).join('')}</div>` : `<div class="empty">Nothing logged yet. Start a timer or log your study.</div>`}
+    </div>
+    <div class="card">
+      <div class="card-head"><span class="card-title">Subjects this week</span>${goBtn('targets', 'Open weekly targets')}</div>
+      ${wp.length ? `<div class="stack" style="gap:16px">${wp.map(s => `<div class="subcat"><div class="row between"><span>${esc(s.name)}</span><small>${fmtH(s.done)} / ${s.weekly}h</small></div>${bar(s.done / (s.weekly * 3600 || 1))}</div>`).join('')}</div>`
+        : `<div class="empty">No subjects yet.</div><button class="btn sm" data-act="add-subject" type="button">${ic('plus')}Add subject</button>`}
+    </div>
+  </div>`;
+}
+function sumRange(a, b) { return S.sessions.filter(s => s.date >= a && s.date <= b).reduce((x, s) => x + s.seconds, 0); }
+function sessionRow(s, withActions = false) {
+  return `<div class="li ${withActions ? 'editable' : ''}">
+    <div class="li-main" ${withActions ? `data-act="edit-session" data-id="${s.id}" role="button" tabindex="0" aria-label="Edit ${esc(s.topic || 'session')}"` : ''}><strong>${esc(s.topic || subjLabel(s.subjectId, s.subId))}</strong>
+      <small><span class="dot" style="background:${SRC[s.source].color}" title="${SRC[s.source].label}"></span>${esc(subjLabel(s.subjectId, s.subId))}${s.source !== 'manual' ? ', ' + timeOf(s.start) : ''}${withActions ? '' : ', ' + relDay(s.date)}</small></div>
+    ${withActions ? `<div class="entry-actions"><button class="icon-btn bare" data-act="edit-session" data-id="${s.id}" type="button" aria-label="Edit">${ic('edit')}</button><button class="icon-btn bare" data-act="del-session" data-id="${s.id}" type="button" aria-label="Delete">${ic('trash')}</button></div>` : ''}
+    <span class="li-val">${fmtHM(s.seconds)}</span></div>`;
+}
+const srcLegend = tt => `<div class="stack" style="gap:10px">${['stopwatch', 'pomodoro', 'manual'].map(s => `<div class="row between"><span class="row" style="gap:8px"><span class="dot" style="background:${SRC[s].color}"></span>${SRC[s].label}</span><span class="muted">${fmtHM(tt[s])}</span></div>`).join('')}</div>`;
+
+/* ================= Render: Study timer ================= */
+function renderTimer() {
+  const t = today(), tt = dayTotals(t), goal = S.settings.dailyGoal * 3600, el = swElapsed();
+  const todays = S.sessions.filter(s => s.date === t).sort((a, b) => b.start - a.start);
+  $('#tab-timer').innerHTML = `${timerSeg()}
+  <div class="grid g-split">
+    <div class="card black timer-card">
+      <div class="row between"><span class="status ${S.sw.running ? 'on' : ''}"><span class="dot"></span>${S.sw.running ? 'Running' : el > 0 ? 'Paused' : 'Ready'}</span><span class="card-sub kbd-hint"><span class="kbd">Space</span> start / pause</span></div>
+      <div class="timer-display" data-live="sw">${fmtHMS(el)}</div>
+      <div class="timer-ctl">
+        <button class="round-ctl primary ${S.sw.running ? 'on' : ''}" data-act="sw-toggle" type="button" aria-label="${S.sw.running ? 'Pause' : 'Start'}">${icf(S.sw.running ? 'pause' : 'play')}</button>
+        <button class="round-ctl" data-act="sw-stop" type="button" aria-label="Stop and save" title="Stop & save" ${el > 0 ? '' : 'disabled'}>${ic('stop')}</button>
+        <button class="round-ctl" data-act="sw-discard" type="button" aria-label="Discard" title="Discard" ${el > 0 ? '' : 'disabled'}>${ic('x')}</button>
+      </div>
+      <div class="timer-setup">
+        ${subjectFields('sw', S.sw.subjectId, S.sw.subId)}
+        <label class="field full"><span>Topic</span><input data-bind="sw.topic" value="${esc(S.sw.topic)}" placeholder="What are you studying?" autocomplete="off"></label>
+      </div>
+    </div>
+    <div class="stack">
+      <div class="card">
+        <div class="card-head"><span class="card-title">Today</span><span class="card-sub">goal ${S.settings.dailyGoal}h</span></div>
+        <div class="row" style="gap:24px;flex-wrap:nowrap">${ring(todayLive() / goal, 96, 7, fmtHM(todayLive()))}<div style="flex:1">${srcLegend(tt)}</div></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><span class="card-title">Sessions today</span></div>
+        ${todays.length ? `<div class="list">${todays.map(s => sessionRow(s, true)).join('')}</div>` : `<div class="empty">No sessions yet. Press play, study, then stop to save.</div>`}
+      </div>
+    </div>
+  </div>`;
+}
+
+/* ================= Render: Pomodoro ================= */
+function renderPomo() {
+  const p = S.pomo, set = S.settings;
+  const rem = pomoRemaining(), dur = pomoPhaseDur();
+  const R = 150, C = 2 * Math.PI * R;
+  const n = pomoCountToday();
+  const dots = Math.max(set.every, Math.ceil((n + 1) / set.every) * set.every);
+  $('#tab-pomo').innerHTML = `${timerSeg()}
+  <div class="grid g-split">
+    <div class="card black pomo-wrap">
+      <div class="chips" role="tablist">${['focus', 'short', 'long'].map(ph => `<button type="button" class="chip ${p.phase === ph ? 'active' : ''}" data-act="pomo-phase" data-phase="${ph}">${phaseName(ph)}</button>`).join('')}</div>
+      <div class="pomo-ring">
+        <svg viewBox="0 0 320 320"><circle class="track" cx="160" cy="160" r="${R}" fill="none" stroke-width="6"/>
+          <circle class="prog" id="pomoProg" cx="160" cy="160" r="${R}" fill="none" stroke-width="6" stroke-linecap="round" stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - (dur - rem) / dur)}" data-c="${C}"/></svg>
+        <div class="center"><div class="t" data-live="pomo">${fmtMS(rem)}</div><small>${p.running ? (p.phase === 'focus' ? 'focusing' : 'on a break') : rem < dur ? 'paused' : dur / 60 + ' min'}</small></div>
+      </div>
+      <div class="row" style="gap:14px">
+        <button class="round-ctl" data-act="pomo-reset" type="button" aria-label="Reset" title="Reset">${ic('reset')}</button>
+        <button class="round-ctl primary ${p.running ? 'on' : ''}" data-act="pomo-toggle" type="button" aria-label="${p.running ? 'Pause' : 'Start'}">${icf(p.running ? 'pause' : 'play')}</button>
+        <button class="round-ctl" data-act="pomo-skip" type="button" aria-label="Skip" title="Skip to next">${ic('skip')}</button>
+      </div>
+      <div class="pomo-dots" title="${n} pomodoros today">${Array.from({ length: dots }, (_, i) => `<i class="${i < n ? 'on' : ''}"></i>`).join('')}</div>
+    </div>
+    <div class="stack">
+      <div class="card">
+        <div class="card-head"><span class="card-title">Focus on</span></div>
+        <div class="form-grid">
+          ${subjectFields('pomo', p.subjectId, p.subId)}
+          <label class="field full"><span>Topic</span><input data-bind="pomo.topic" value="${esc(p.topic)}" placeholder="e.g. Organic chemistry — alkenes" autocomplete="off"></label>
+          <label class="check full"><input type="checkbox" data-bind="pomo.addReview" ${p.addReview ? 'checked' : ''}> Add topic to spaced repetition</label>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><span class="card-title">Lengths (minutes)</span><button class="btn ghost sm" data-act="pomo-defaults" type="button">25 / 5</button></div>
+        <div class="len-grid">
+          ${[['focus', 'Focus'], ['short', 'Short'], ['long', 'Long'], ['every', 'Long after']].map(([k, l]) => `<label class="field"><span>${l}</span><input type="number" min="1" max="${k === 'every' ? 12 : 180}" value="${set[k]}" data-setting-num="${k}"></label>`).join('')}
+        </div>
+        <div class="setting-row mt-16"><div class="lbl"><strong>Auto-start breaks</strong></div><label class="switch"><input type="checkbox" data-setting-bool="autoBreak" ${set.autoBreak ? 'checked' : ''}><span></span></label></div>
+        <div class="setting-row"><div class="lbl"><strong>Auto-start next focus</strong></div><label class="switch"><input type="checkbox" data-setting-bool="autoFocus" ${set.autoFocus ? 'checked' : ''}><span></span></label></div>
+      </div>
+    </div>
+  </div>`;
+}
+
+/* ================= Render: Study log ================= */
+let logDays = 14;
+function renderLog() {
+  const t = today();
+  const start = addDays(t, -(logDays - 1));
+  const list = S.sessions.filter(s => s.date >= start).sort((a, b) => b.date.localeCompare(a.date) || b.start - a.start);
+  const groups = {};
+  list.forEach(s => (groups[s.date] = groups[s.date] || []).push(s));
+  const older = S.sessions.some(s => s.date < start);
+  $('#tab-log').innerHTML = `
+  <button class="btn mobile-cta" data-act="quick-log" type="button">${ic('plus')}New entry</button>
+  <div class="grid g-split-r">
+    <form class="card" id="logForm">
+      <div class="card-head"><span class="card-title">New entry</span></div>
+      <div class="form-grid">
+        <label class="field"><span>Date</span><input type="date" name="date" value="${t}" max="${t}" required></label>
+        <div class="field"><span>Time spent</span><div class="row" style="flex-wrap:nowrap;gap:6px"><input type="number" name="h" min="0" max="24" placeholder="h" style="text-align:center"><input type="number" name="m" min="0" max="59" placeholder="min" style="text-align:center"></div></div>
+        ${subjectFields('log')}
+        <label class="field full"><span>Topic</span><input name="topic" placeholder="e.g. Newton's laws — friction" autocomplete="off" required></label>
+        <label class="field full"><span>Notes</span><textarea name="notes" placeholder="Key points to recall later"></textarea></label>
+        <label class="check full"><input type="checkbox" name="review" checked> Add to spaced repetition</label>
+      </div>
+      <button class="btn mt-24" type="submit" style="width:100%">Save</button>
+    </form>
+    <div class="card">
+      <div class="card-head"><span class="card-title">Log</span><span class="card-sub">${fmtHM(list.reduce((a, s) => a + s.seconds, 0))} in ${logDays} days</span></div>
+      ${Object.keys(groups).length ? Object.entries(groups).map(([k, ss]) => `<div class="day-group"><h4><span>${k === t ? 'Today' : k === addDays(t, -1) ? 'Yesterday' : fmtDate(k)}</span><span>${fmtHM(ss.reduce((a, s) => a + s.seconds, 0))}</span></h4>
+        <div class="list">${ss.map(s => sessionRow(s, true)).join('')}</div></div>`).join('') : `<div class="empty">No entries yet. Timer and Pomodoro sessions appear here automatically.</div>`}
+      ${older ? `<div class="row mt-16" style="justify-content:center"><button class="btn ghost sm" data-act="log-more" type="button">Show older</button></div>` : ''}
+    </div>
+  </div>`;
+  $('#logForm').addEventListener('submit', e => {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    const secs = (+f.get('h') || 0) * 3600 + (+f.get('m') || 0) * 60;
+    const topic = (f.get('topic') || '').trim();
+    if (!topic) { toast('Add the topic you studied'); return; }
+    if (!secs && !f.get('review')) { toast('Add the time you spent'); return; }
+    const date = f.get('date') || t;
+    if (secs) addSession({ date, start: parseD(date).getTime() + 12 * 3600000, seconds: secs, source: 'manual', subjectId: f.get('logsubject'), subId: f.get('logsub'), topic, notes: f.get('notes') || '' }, !!f.get('review'));
+    else { addReview({ studied: date, subjectId: f.get('logsubject'), subId: f.get('logsub'), topic, notes: f.get('notes') || '' }); save(); }
+    toast(secs ? `Saved ${fmtHM(secs)} of ${topic}` : `Added “${topic}” to reviews`);
+    render();
+  });
+}
+
+/* ================= Session modal (save / edit) ================= */
+function openSessionModal({ title, id = null, seconds, date, start, source, subjectId = '', subId = '', topic = '', notes = '', addReview: rev = true, onSaved }) {
+  const mins = Math.max(1, Math.round(seconds / 60));
+  openModal({
+    title,
+    body: `<div class="form-grid">
+      <label class="field"><span>Date</span><input type="date" name="date" value="${date}" max="${today()}"></label>
+      <label class="field"><span>Minutes</span><input type="number" name="mins" min="1" max="1440" value="${mins}"></label>
+      ${subjectFields('m', subjectId, subId)}
+      <label class="field full"><span>Topic</span><input name="topic" value="${esc(topic)}" placeholder="What did you study?" autocomplete="off"></label>
+      <label class="field full"><span>Notes</span><textarea name="notes" placeholder="Key points to recall later">${esc(notes)}</textarea></label>
+      ${id ? '' : `<label class="check full"><input type="checkbox" name="review" ${rev ? 'checked' : ''}> Add to spaced repetition</label>`}
+    </div>`,
+    footer: `${id ? '<button type="button" class="btn danger" id="delSession">Delete</button>' : '<button type="button" class="btn danger" data-act="modal-discard">Discard</button>'}<span class="spacer"></span><button type="button" class="btn ghost" data-close>Cancel</button><button type="submit" class="btn">${id ? 'Save changes' : 'Save session'}</button>`,
+    onSubmit: f => {
+      const secs = clamp(+f.get('mins') || 0, 1, 1440) * 60;
+      const data = { date: f.get('date') || date, subjectId: f.get('msubject'), subId: f.get('msub'), topic: (f.get('topic') || '').trim(), notes: (f.get('notes') || '').trim() };
+      if (id) {
+        const s = S.sessions.find(x => x.id === id);
+        if (s) Object.assign(s, data, { seconds: secs });
+        save(); toast('Session updated');
+      } else {
+        addSession({ ...data, start, seconds: secs, source }, !!f.get('review'));
+        toast(`Saved ${fmtHM(secs)}`);
+        onSaved && onSaved();
+      }
+      render();
+    },
+  });
+  if (id) {
+    $('#delSession').onclick = () => {
+      const i = S.sessions.findIndex(x => x.id === id); if (i < 0) return;
+      const [gone] = S.sessions.splice(i, 1); save(); closeModal(); render();
+      toast('Session deleted', () => { S.sessions.splice(i, 0, gone); save(); render(); });
+    };
+  }
+  if (!id) {
+    const d = $('[data-act="modal-discard"]');
+    if (d) d.onclick = () => { if (confirm('Discard this session? The time will not be saved.')) { onSaved && onSaved(); closeModal(); render(); } };
+  }
+}
+
+/* ================= Render: Reviews ================= */
+function renderReviews() {
+  const t = today(), due = reviewsDue();
+  const pending = S.reviews.filter(r => !r.mastered && r.due > t).sort((a, b) => a.due.localeCompare(b.due));
+  const week = pending.filter(r => r.due <= addDays(t, 7)).length;
+  const mastered = S.reviews.filter(r => r.mastered).length;
+  const byDay = {};
+  pending.filter(r => r.due <= addDays(t, 30)).forEach(r => (byDay[r.due] = byDay[r.due] || []).push(r));
+  const notifState = !('Notification' in window) ? 'unsupported' : Notification.permission === 'granted' && S.settings.notify ? 'on' : Notification.permission === 'denied' ? 'blocked' : 'off';
+  $('#tab-reviews').innerHTML = `
+  <div class="row between">
+    <div class="summary-line"><div><b>${due.length}</b><span>due today</span></div><div><b>${week}</b><span>next 7 days</span></div><div><b>${mastered}</b><span>mastered</span></div></div>
+    <button class="btn ghost sm" data-act="add-review" type="button">${ic('plus')}Add topic</button>
+  </div>
+  <div class="grid g-split mt-24">
+    <div class="stack">
+      ${due.length ? due.map(reviewCard).join('') : `<div class="card"><div class="empty" style="padding:6px 0">All caught up. Topics you log come back here on day ${S.settings.intervals.join(', ')}.</div></div>`}
+    </div>
+    <div class="stack">
+      <div class="card">
+        <div class="card-head"><span class="card-title">Upcoming</span><span class="card-sub">30 days</span></div>
+        ${Object.keys(byDay).length ? Object.entries(byDay).map(([k, rs]) => `<div class="upcoming-day"><div class="ud-date">${fmtShort(k)}</div>
+          <div class="ud-items">${rs.map(r => `<span class="tag" title="${esc(subjLabel(r.subjectId, r.subId))}">${esc(r.topic)}</span>`).join('')}</div></div>`).join('') : `<div class="empty" style="padding:0">Nothing scheduled.</div>`}
+      </div>
+      <div class="card">
+        <div class="card-head"><span class="card-title">Reminders</span></div>
+        <div class="setting-row"><div class="lbl"><strong>Browser notification</strong><small>${notifState === 'on' ? 'On, while the site is open' : notifState === 'blocked' ? 'Blocked in browser settings' : notifState === 'unsupported' ? 'Not supported here' : 'Off'}</small></div>
+          ${notifState === 'off' ? '<button class="btn sm" data-act="enable-notif" type="button">Enable</button>' : ''}</div>
+        <div class="setting-row"><div class="lbl"><strong>Time</strong></div><input type="time" class="input" style="width:118px" value="${S.settings.reminderTime}" data-setting-text="reminderTime"></div>
+        <div class="setting-row"><div class="lbl"><strong>Calendar alerts</strong><small>Import into your phone calendar</small></div><button class="btn ghost sm" data-act="export-ics" type="button">${ic('down')}.ics</button></div>
+      </div>
+    </div>
+  </div>`;
+}
+function reviewCard(r) {
+  const t = today(), iv = S.settings.intervals, late = diffDays(r.due, t);
+  return `<div class="review-card">
+    <div class="rc-top"><div class="rc-info"><h4>${esc(r.topic)}</h4>
+      <div class="meta">${esc(subjLabel(r.subjectId, r.subId))}, studied ${relDay(r.studied)}${late > 0 ? `, <span class="overdue">${late} day${late > 1 ? 's' : ''} late</span>` : ''}</div>
+      <div class="stage-dots" title="Review ${r.stage + 1} of ${iv.length}">${iv.map((_, i) => `<i class="${i <= r.stage ? 'on' : ''}"></i>`).join('')}</div></div>
+      <div class="rc-tools">
+        <button class="icon-btn bare" data-act="rev-quiz" data-id="${r.id}" type="button" title="AI quiz (Gemini)" aria-label="AI quiz">${ic('spark')}</button>
+        <button class="icon-btn bare" data-act="rev-snooze" data-id="${r.id}" type="button" title="Move to tomorrow" aria-label="Move to tomorrow">${ic('later')}</button>
+        <button class="icon-btn bare" data-act="rev-del" data-id="${r.id}" type="button" title="Remove" aria-label="Remove from reviews">${ic('trash')}</button>
+      </div></div>
+    ${r.notes ? `<details><summary>Show notes</summary><div class="notes">${esc(r.notes)}</div></details>` : ''}
+    <div class="rc-actions">
+      <button class="btn sm" data-act="rev-ok" data-id="${r.id}" type="button">Remembered</button>
+      <button class="btn ghost sm" data-act="rev-fail" data-id="${r.id}" type="button">Forgot</button>
+    </div></div>`;
+}
+function exportICS() {
+  const t = today(), iv = S.settings.intervals;
+  const byDay = {};
+  S.reviews.filter(r => !r.mastered).forEach(r => {
+    for (let st = r.stage; st < iv.length; st++) {
+      let k = st === r.stage ? r.due : addDays(r.base, iv[st]);
+      if (k < t) k = t;
+      (byDay[k] = byDay[k] || []).push(r.topic);
+    }
+  });
+  const days = Object.keys(byDay).sort();
+  if (!days.length) { toast('No reviews to export yet'); return; }
+  const [hh, mm] = S.settings.reminderTime.split(':');
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
+  const escI = s => s.replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\n/g, '\\n');
+  const fold = line => { const out = []; while (line.length > 73) { out.push(line.slice(0, 73)); line = ' ' + line.slice(73); } out.push(line); return out.join('\r\n'); };
+  const ev = days.map(k => {
+    const ds = k.replace(/-/g, '');
+    const topics = [...new Set(byDay[k])];
+    return ['BEGIN:VEVENT', `UID:studylab-review-${ds}@studylab`, `DTSTAMP:${stamp}`, `DTSTART:${ds}T${hh}${mm}00`, 'DURATION:PT20M',
+      fold(`SUMMARY:${escI(`Recall ${topics.length} topic${topics.length > 1 ? 's' : ''} (StudyLab)`)}`),
+      fold(`DESCRIPTION:${escI('Today review:\n' + topics.map(x => '- ' + x).join('\n'))}`),
+      'BEGIN:VALARM', 'ACTION:DISPLAY', 'DESCRIPTION:Study review', 'TRIGGER:PT0M', 'END:VALARM', 'END:VEVENT'].join('\r\n');
+  });
+  const ics = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//StudyLab//Reviews//EN', 'CALSCALE:GREGORIAN', 'X-WR-CALNAME:StudyLab reviews', ...ev, 'END:VCALENDAR'].join('\r\n');
+  download(`studylab-reviews-${t}.ics`, ics, 'text/calendar');
+  toast(`Exported ${days.length} review days`);
+}
+function download(name, text, type) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], { type }));
+  a.download = name; document.body.appendChild(a); a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+}
+
+/* ================= Render: Weekly targets ================= */
+let weekOffset = 0;
+function renderTargets() {
+  const ws = addDays(weekStartKey(), weekOffset * 7), we = addDays(ws, 6), t = today();
+  const wp = weekProgress(ws);
+  const done = wp.reduce((a, s) => a + s.done, 0), target = wp.reduce((a, s) => a + s.weekly * 3600, 0);
+  const daysLeft = t < ws ? 7 : t > we ? 0 : diffDays(t, we) + 1;
+  const left = Math.max(0, target - done);
+  $('#tab-targets').innerHTML = `
+  <div class="row between">
+    <div class="week-nav"><button class="icon-btn" data-act="week-prev" type="button" aria-label="Previous week">${ic('left')}</button><strong>${fmtShort(ws)} – ${fmtShort(we)}</strong><button class="icon-btn" data-act="week-next" type="button" aria-label="Next week" ${weekOffset >= 0 ? 'disabled' : ''}>${ic('right')}</button></div>
+    <div class="row">${S.subjects.length ? '' : '<button class="btn ghost sm" data-act="sample-subject" type="button">Use an example</button>'}<button class="btn sm" data-act="add-subject" type="button">${ic('plus')}Subject</button></div>
+  </div>
+  ${S.subjects.length ? `
+  <div class="card lime mt-24"><div class="row" style="gap:28px;flex-wrap:nowrap">${ring(target ? done / target : 0, 84, 7, (target ? Math.round((done / target) * 100) : 0) + '%')}
+    <div class="stats" style="--n:4;flex:1"><div><span class="lbl">Done</span><span class="val">${fmtH(done)}<small> / ${fmtH(target, 0)}</small></span></div><div><span class="lbl">Left</span><span class="val">${fmtH(left)}</span></div><div><span class="lbl">Days left</span><span class="val">${daysLeft}</span></div><div><span class="lbl">Per day</span><span class="val">${daysLeft ? fmtH(left / daysLeft) : '—'}</span></div></div></div></div>
+  <div class="grid g-2 mt-16">${wp.map(s => subjectCard(s, daysLeft)).join('')}</div>`
+  : `<div class="card mt-24"><p class="muted">Add a subject with a weekly hour target, e.g. Maths 90h, split into sub-categories like Theory 30h, Practice 30h, Past papers 30h. Time you log under it fills the bars.</p></div>`}`;
+}
+function subjectCard(s, daysLeft) {
+  const target = s.weekly * 3600, left = Math.max(0, target - s.done);
+  const subSum = s.subs.reduce((a, b) => a + b.weekly, 0);
+  return `<div class="card subject-card">
+    <div class="subject-head">${ring(target ? s.done / target : 0, 64, 6, (target ? Math.round((s.done / target) * 100) : 0) + '%')}
+      <div style="flex:1;min-width:0"><h3>${esc(s.name)}</h3><div class="card-sub">${fmtH(s.done)} of ${s.weekly}h${daysLeft && left ? `, ${fmtH(left / daysLeft)} a day to finish` : ''}</div></div>
+      <button class="icon-btn bare" data-act="log-for" data-id="${s.id}" type="button" aria-label="Log time" title="Log time">${ic('plus')}</button>
+      <button class="icon-btn bare" data-act="edit-subject" data-id="${s.id}" type="button" aria-label="Edit subject" title="Edit">${ic('edit')}</button></div>
+    ${subSum > s.weekly ? `<div class="warn-note">Sub-categories add up to ${subSum}h, more than ${s.weekly}h.</div>` : ''}
+    ${s.subs.map(b => { const bt = b.weekly * 3600; return `<div class="subcat"><div class="row between"><span>${esc(b.name)}</span><small>${fmtH(b.done)} / ${b.weekly}h</small></div>${bar(bt ? b.done / bt : 0)}</div>`; }).join('')}
+    ${s.general > 0 ? `<div class="subcat"><div class="row between"><span class="muted">Unsorted</span><small>${fmtH(s.general)}</small></div></div>` : ''}
+  </div>`;
+}
+function openSubjectModal(id = null) {
+  const s = id ? subjOf(id) : { name: '', weekly: 20, subs: [] };
+  const subRow = (b = { id: '', name: '', weekly: 5 }) => `<div class="sub-row"><input class="input" name="subname" value="${esc(b.name)}" placeholder="Sub-category"><input class="input" type="number" min="0" step="0.5" name="subhours" value="${b.weekly}" title="Hours per week"><button type="button" class="icon-btn bare" data-act="rm-subrow" aria-label="Remove">${ic('x')}</button><input type="hidden" name="subid" value="${b.id}"></div>`;
+  openModal({
+    title: id ? 'Edit subject' : 'New subject',
+    body: `<div class="form-grid">
+      <label class="field"><span>Name</span><input name="name" value="${esc(s.name)}" placeholder="e.g. Combined Maths" required></label>
+      <label class="field"><span>Hours per week</span><input type="number" name="weekly" min="0" step="0.5" value="${s.weekly}"></label>
+      <div class="field full"><span class="field-label">Sub-categories and weekly hours</span><div class="sub-rows" id="subRows">${s.subs.map(subRow).join('')}</div>
+        <div class="row mt-8"><button type="button" class="btn ghost sm" id="addSubRow">${ic('plus')}Add</button><span class="card-sub" id="subSum"></span></div></div>
+    </div>`,
+    footer: `${id ? '<button type="button" class="btn danger" id="delSubject">Delete</button>' : ''}<span class="spacer"></span><button type="button" class="btn ghost" data-close>Cancel</button><button type="submit" class="btn">Save</button>`,
+    onSubmit: f => {
+      const name = (f.get('name') || '').trim();
+      if (!name) { toast('Give the subject a name'); return true; }
+      const names = f.getAll('subname'), hours = f.getAll('subhours'), ids = f.getAll('subid');
+      const subs = names.map((n, i) => ({ id: ids[i] || uid(), name: n.trim(), weekly: Math.max(0, +hours[i] || 0) })).filter(b => b.name);
+      if (id) Object.assign(s, { name, weekly: Math.max(0, +f.get('weekly') || 0), subs });
+      else S.subjects.push({ id: uid(), name, weekly: Math.max(0, +f.get('weekly') || 0), subs });
+      save(); render(); toast(id ? 'Subject updated' : `Added ${name}`);
+    },
+  });
+  const rows = $('#subRows');
+  const updSum = () => { const sum = $$('[name=subhours]', rows).reduce((a, i) => a + (+i.value || 0), 0); const w = +$('[name=weekly]').value || 0; $('#subSum').textContent = $$('.sub-row', rows).length ? `${sum}h of ${w}h` : ''; };
+  $('#addSubRow').onclick = () => { rows.insertAdjacentHTML('beforeend', subRow()); updSum(); $$('[name=subname]', rows).pop().focus(); };
+  rows.addEventListener('click', e => { if (e.target.closest('[data-act="rm-subrow"]')) { e.target.closest('.sub-row').remove(); updSum(); } });
+  $('#modalBody').addEventListener('input', updSum); updSum();
+  if (!id) $('#addSubRow').click();
+  const del = $('#delSubject');
+  if (del) del.onclick = () => {
+    if (!confirm(`Delete “${s.name}”? Logged sessions stay in your log without a subject.`)) return;
+    S.subjects = S.subjects.filter(x => x.id !== id);
+    S.sessions.forEach(x => { if (x.subjectId === id) { x.subjectId = ''; x.subId = ''; } });
+    S.reviews.forEach(x => { if (x.subjectId === id) { x.subjectId = ''; x.subId = ''; } });
+    save(); closeModal(); render(); toast('Subject deleted');
+  };
+}
+
+/* ================= Render: Progress ================= */
+let rangeDays = 14, calMonth = null, showTable = false;
+function renderProgress() {
+  const t = today();
+  const days = []; for (let i = rangeDays - 1; i >= 0; i--) days.push(addDays(t, -i));
+  const totals = days.map(k => ({ k, ...dayTotals(k) }));
+  const sum = totals.reduce((a, d) => a + d.total, 0);
+  const best = totals.reduce((b, d) => (d.total > b.total ? d : b), { total: 0, k: '' });
+  const goalDays = totals.filter(d => d.total >= S.settings.dailyGoal * 3600).length;
+  const bySubj = {};
+  S.sessions.filter(s => s.date >= days[0]).forEach(s => { const key = s.subjectId || ''; bySubj[key] = (bySubj[key] || 0) + s.seconds; });
+  const subjRows = Object.entries(bySubj).sort((a, b) => b[1] - a[1]);
+  const maxSubj = subjRows[0]?.[1] || 1;
+  const bySrc = { stopwatch: 0, pomodoro: 0, manual: 0 }; totals.forEach(d => { bySrc.stopwatch += d.stopwatch; bySrc.pomodoro += d.pomodoro; bySrc.manual += d.manual; });
+
+  $('#tab-progress').innerHTML = `
+  <div class="row between">
+    <div class="chips">${[7, 14, 30, 90].map(n => `<button class="chip ${n === rangeDays ? 'active' : ''}" data-act="range" data-n="${n}" type="button">${n} days</button>`).join('')}</div>
+    <button class="btn ghost sm" data-act="ai-insights" type="button" title="Uses your Gemini key">${ic('spark')}AI insights</button>
+  </div>
+  <div class="ai-out mt-16" id="aiInsightOut" hidden></div>
+  <div class="card mt-16"><div class="stats" style="--n:4">
+    <div><span class="lbl">Total</span><span class="val">${fmtHM(sum)}</span></div>
+    <div><span class="lbl">Daily average</span><span class="val">${fmtHM(sum / rangeDays)}</span></div>
+    <div><span class="lbl">Best day</span><span class="val">${fmtHM(best.total)}</span></div>
+    <div><span class="lbl">Goal reached</span><span class="val">${goalDays}<small> / ${rangeDays} days</small></span></div>
+  </div></div>
+  <div class="card mt-16">
+    <div class="card-head"><span class="card-title">Daily study time</span><button class="btn ghost sm" data-act="toggle-table" type="button">${showTable ? 'Chart' : 'Table'}</button></div>
+    <div class="legend-row" style="margin-bottom:14px">${['stopwatch', 'pomodoro', 'manual'].map(s => `<span><i class="sw" style="background:${SRC[s].color}"></i>${SRC[s].label} <span class="muted">${fmtHM(bySrc[s])}</span></span>`).join('')}</div>
+    ${showTable ? `<div class="table-scroll"><table class="data-table"><thead><tr><th>Date</th><th>Study timer</th><th>Pomodoro</th><th>Manual</th><th>Total</th></tr></thead><tbody>
+      ${[...totals].reverse().map(d => `<tr><td>${fmtDate(d.k)}</td><td>${fmtHM(d.stopwatch)}</td><td>${fmtHM(d.pomodoro)}</td><td>${fmtHM(d.manual)}</td><td>${fmtHM(d.total)}</td></tr>`).join('')}</tbody></table></div>`
+      : `<div class="chart" id="dailyChart"></div>`}
+  </div>
+  <div class="grid g-split mt-16">
+    <div class="card">
+      <div class="card-head"><span class="card-title">By subject</span><span class="card-sub">${rangeDays} days</span></div>
+      ${subjRows.length ? subjRows.map(([id, v]) => `<div class="hbar-row"><span class="nm" title="${esc(subjOf(id)?.name || 'No subject')}">${esc(subjOf(id)?.name || 'No subject')}</span><div><div class="hbar" style="width:${(v / maxSubj) * 100}%"></div></div><span class="vl">${fmtH(v)}</span></div>`).join('') : `<div class="empty">No study time in this range.</div>`}
+    </div>
+    ${calendarCard()}
+  </div>`;
+  if (!showTable) drawDailyChart($('#dailyChart'), totals);
+}
+function calendarCard() {
+  const t = today();
+  const base = calMonth || t.slice(0, 7);
+  const [y, m] = base.split('-').map(Number);
+  const first = new Date(y, m - 1, 1), daysIn = new Date(y, m, 0).getDate();
+  const lead = (first.getDay() - S.settings.weekStart + 7) % 7;
+  const goal = S.settings.dailyGoal * 3600;
+  const dows = Array.from({ length: 7 }, (_, i) => DOW[(i + S.settings.weekStart) % 7].slice(0, 1));
+  let cells = '';
+  for (let i = 0; i < lead; i++) cells += '<div class="day blank"></div>';
+  for (let d = 1; d <= daysIn; d++) {
+    const k = `${y}-${pad(m)}-${pad(d)}`, tot = dayTotals(k).total;
+    const lvl = tot <= 0 ? 0 : tot >= goal ? 4 : tot >= goal * 0.66 ? 3 : tot >= goal * 0.33 ? 2 : 1;
+    cells += `<div class="day l${lvl} ${k === t ? 'today' : ''} ${k > t ? 'future' : ''}" ${tot > 0 ? `data-tip-day="${k}"` : ''}>${d}</div>`;
+  }
+  const isCur = base === t.slice(0, 7);
+  return `<div class="card lime">
+    <div class="card-head"><span class="card-title">History</span>
+      <div class="row" style="gap:4px"><button class="icon-btn bare" data-act="cal-prev" type="button" aria-label="Previous month">${ic('left')}</button><span style="min-width:76px;text-align:center;font-weight:500">${MON[m - 1]} ${y}</span><button class="icon-btn bare" data-act="cal-next" type="button" aria-label="Next month" ${isCur ? 'disabled' : ''}>${ic('right')}</button></div></div>
+    <div class="cal">${dows.map(d => `<div class="dow">${d}</div>`).join('')}${cells}</div>
+    <div class="row mt-16 card-sub" style="justify-content:center;gap:8px"><span>less</span><span class="cal-legend cal">${[0, 1, 2, 3, 4].map(l => `<span class="day l${l}"></span>`).join('')}</span><span>goal met</span></div>
+  </div>`;
+}
+/** Stacked bar chart (SVG). One y-axis in hours; 2px gaps between segments; 4px rounded tops. */
+function drawDailyChart(el, totals) {
+  if (!el) return;
+  const W = Math.max(320, el.clientWidth), H = 260, ml = 34, mr = 6, mt = 14, mb = 28;
+  const iw = W - ml - mr, ih = H - mt - mb;
+  const goalH = S.settings.dailyGoal;
+  const maxH = Math.max(goalH, ...totals.map(d => d.total / 3600), 1);
+  const step = maxH <= 4 ? 1 : maxH <= 8 ? 2 : maxH <= 16 ? 4 : 6;
+  const top = Math.ceil(maxH / step) * step;
+  const y = h => mt + ih - (h / top) * ih;
+  const n = totals.length, slot = iw / n, bw = Math.max(3, Math.min(24, slot * 0.55));
+  let g = '';
+  for (let v = 0; v <= top; v += step) g += `<line class="grid-line" x1="${ml}" x2="${W - mr}" y1="${y(v)}" y2="${y(v)}"/><text class="axis-text" x="${ml - 8}" y="${y(v) + 4}" text-anchor="end">${v}h</text>`;
+  const labelEvery = Math.ceil(n / Math.floor(iw / 46));
+  let bars = '';
+  totals.forEach((d, i) => {
+    const cx = ml + slot * i + slot / 2, x = cx - bw / 2;
+    let acc = 0;
+    const segs = ['stopwatch', 'pomodoro', 'manual'].filter(s => d[s] > 0);
+    segs.forEach((s, j) => {
+      const h0 = acc, h1 = acc + d[s] / 3600; acc = h1;
+      const yTop = y(h1); let yBot = y(h0);
+      if (j > 0) yBot -= 2;
+      const hgt = Math.max(1, yBot - yTop);
+      const r = j === segs.length - 1 ? Math.min(4, bw / 2, hgt) : 0;
+      bars += `<path d="${roundTop(x, yTop, bw, hgt, r)}" fill="${SRC[s].color}"/>`;
+    });
+    if ((n - 1 - i) % labelEvery === 0) {
+      const dd = parseD(d.k);
+      bars += `<text class="axis-text" x="${cx}" y="${H - 8}" text-anchor="middle">${n <= 14 ? DOW[dd.getDay()].slice(0, 2) + ' ' + dd.getDate() : dd.getDate() + ' ' + MON[dd.getMonth()]}</text>`;
+    }
+    bars += `<rect class="hit" x="${ml + slot * i}" y="${mt}" width="${slot}" height="${ih}" rx="6" data-tip-day="${d.k}"/>`;
+  });
+  const goal = `<line class="goal-line" x1="${ml}" x2="${W - mr}" y1="${y(goalH)}" y2="${y(goalH)}"/><text class="goal-text" x="${W - mr}" y="${y(goalH) - 5}" text-anchor="end">goal ${goalH}h</text>`;
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="Daily study time for the last ${n} days">${g}${goal}${bars}</svg>`;
+}
+function roundTop(x, y, w, h, r) {
+  if (!r) return `M${x},${y}h${w}v${h}h${-w}z`;
+  return `M${x},${y + h}V${y + r}Q${x},${y} ${x + r},${y}H${x + w - r}Q${x + w},${y} ${x + w},${y + r}V${y + h}z`;
+}
+
+/* ================= Render: Settings ================= */
+function renderSettings() {
+  const st = S.settings;
+  const notifState = !('Notification' in window) ? 'unsupported' : Notification.permission === 'granted' && st.notify ? 'on' : Notification.permission === 'denied' ? 'blocked' : 'off';
+  const num = (k, label, hint, min, max, stepv = 1) => `<div class="setting-row"><div class="lbl"><strong>${label}</strong>${hint ? `<small>${hint}</small>` : ''}</div><input class="input num-input" type="number" min="${min}" max="${max}" step="${stepv}" value="${st[k]}" data-setting-num="${k}"></div>`;
+  const sw = (k, label, hint) => `<div class="setting-row"><div class="lbl"><strong>${label}</strong>${hint ? `<small>${hint}</small>` : ''}</div><label class="switch"><input type="checkbox" data-setting-bool="${k}" ${st[k] ? 'checked' : ''}><span></span></label></div>`;
+  $('#tab-settings').innerHTML = `
+  <div class="grid g-2" style="align-items:start">
+    <div class="stack">
+      <div class="card">
+        <div class="card-head"><span class="card-title">Pomodoro</span><button class="btn ghost sm" data-act="pomo-defaults" type="button">Reset to 25 / 5</button></div>
+        ${num('focus', 'Focus', 'minutes', 1, 180)}
+        ${num('short', 'Short break', 'minutes', 1, 60)}
+        ${num('long', 'Long break', 'minutes', 1, 90)}
+        ${num('every', 'Long break after', 'focus sessions', 1, 12)}
+        ${sw('autoBreak', 'Auto-start breaks')}
+        ${sw('autoFocus', 'Auto-start next focus')}
+        <div class="setting-row"><div class="lbl"><strong>Sound</strong></div><div class="row"><button class="btn ghost sm" data-act="test-sound" type="button">Test</button><label class="switch"><input type="checkbox" data-setting-bool="sound" ${st.sound ? 'checked' : ''}><span></span></label></div></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><span class="card-title">Goals</span></div>
+        ${num('dailyGoal', 'Daily goal', 'hours', 0.5, 20, 0.5)}
+        <div class="setting-row"><div class="lbl"><strong>Week starts</strong></div>
+          <select class="input" style="width:130px" data-setting-sel="weekStart">${[1, 0, 6].map(d => `<option value="${d}" ${st.weekStart === d ? 'selected' : ''}>${['Sunday', 'Monday', '', '', '', '', 'Saturday'][d]}</option>`).join('')}</select></div>
+        <div class="setting-row"><div class="lbl"><strong>Name</strong><small>for the greeting</small></div><input class="input" style="width:170px" value="${esc(st.name)}" data-setting-text="name" placeholder="Optional"></div>
+      </div>
+    </div>
+    <div class="stack">
+      <div class="card">
+        <div class="card-head"><span class="card-title">Spaced repetition</span></div>
+        <div class="setting-row"><div class="lbl"><strong>Review days</strong><small>days after studying</small></div><input class="input" style="width:170px" value="${st.intervals.join(', ')}" data-act-input="intervals"></div>
+        <div class="setting-row"><div class="lbl"><strong>Morning reminder</strong></div><input type="time" class="input" style="width:118px" value="${st.reminderTime}" data-setting-text="reminderTime"></div>
+        <div class="setting-row"><div class="lbl"><strong>Notifications</strong><small>${notifState === 'on' ? 'On' : notifState === 'blocked' ? 'Blocked in browser settings' : notifState === 'unsupported' ? 'Not supported here' : 'Off'}</small></div>
+          ${notifState === 'off' ? '<button class="btn sm" data-act="enable-notif" type="button">Enable</button>' : notifState === 'on' ? '<button class="btn ghost sm" data-act="disable-notif" type="button">Turn off</button>' : ''}</div>
+      </div>
+      <div class="card">
+        <div class="card-head"><span class="card-title">AI assistant (optional)</span></div>
+        <div class="form-grid">
+          <label class="field full"><span>Gemini API key</span><input type="password" value="${esc(st.geminiKey)}" data-setting-text="geminiKey" placeholder="From Google AI Studio" autocomplete="off"></label>
+          <label class="field full"><span>Model</span><input value="${esc(st.geminiModel)}" data-setting-text="geminiModel"></label>
+        </div>
+        <p class="card-sub mt-12">Stored only in this browser, sent only to Google. Enables recall quizzes and weekly insights.</p>
+        <div class="row mt-12"><button class="btn ghost sm" data-act="test-ai" type="button">Test key</button><span class="card-sub" id="aiTest"></span></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><span class="card-title">Data</span><span class="card-sub">${S.sessions.length} sessions, ${S.reviews.length} topics</span></div>
+        <p class="card-sub">Saved in this browser only. Export a backup to keep it safe or move it to another device.</p>
+        <div class="row mt-16"><button class="btn sm" data-act="export-json" type="button">Export</button><label class="btn ghost sm" style="cursor:pointer">Import<input type="file" accept="application/json,.json" id="importFile" hidden></label><span class="spacer"></span><button class="btn danger sm" data-act="reset-all" type="button">Erase all</button></div>
+      </div>
+    </div>
+  </div>`;
+  $('#importFile').addEventListener('change', importJSON);
+}
+function exportJSON() { download(`studylab-backup-${today()}.json`, JSON.stringify(S, null, 2), 'application/json'); toast('Backup downloaded'); }
+function importJSON(e) {
+  const file = e.target.files[0]; if (!file) return;
+  const r = new FileReader();
+  r.onload = () => {
+    try {
+      const d = JSON.parse(r.result);
+      if (!d || !Array.isArray(d.sessions) || !Array.isArray(d.subjects)) throw new Error('bad');
+      if (!confirm('Replace all current data with this backup?')) return;
+      const key = S.settings.geminiKey;
+      localStorage.setItem(KEY, JSON.stringify(d)); S = load();
+      if (!S.settings.geminiKey) S.settings.geminiKey = key;
+      save(); render(); toast('Backup imported');
+    } catch (err) { toast('That file is not a StudyLab backup'); }
+  };
+  r.readAsText(file);
+}
+
+/* ================= events ================= */
+document.addEventListener('click', e => {
+  const g = e.target.closest('[data-go]');
+  if (g) { go(g.dataset.go); return; }
+  const a = e.target.closest('[data-act]');
+  if (!a || a.disabled) return;
+  const id = a.dataset.id;
+  switch (a.dataset.act) {
+    case 'sw-toggle': unlockAudio(); swToggle(); break;
+    case 'sw-stop': swStop(); break;
+    case 'sw-discard': { const keep = { ...S.sw, acc: swElapsed(), running: false }; swReset(); toast('Timer discarded', () => { S.sw = keep; save(); render(); }); break; }
+    case 'sw-start-go': go('timer'); swStart(); break;
+    case 'pomo-toggle': pomoToggle(); break;
+    case 'pomo-reset': pomoReset(); break;
+    case 'pomo-skip': pomoSkip(); break;
+    case 'pomo-start-go': go('pomo'); pomoStart(); break;
+    case 'pomo-phase':
+      if (S.pomo.running && !confirm('Switch phase? The current timer will stop.')) break;
+      if (S.pomo.running && S.pomo.phase === 'focus') { const el = pomoFocusElapsed(); if (el >= 60) pomoLogFocus(el); }
+      pomoSetPhase(a.dataset.phase); save(); render(); break;
+    case 'pomo-defaults': Object.assign(S.settings, { focus: 25, short: 5, long: 15, every: 4 }); if (!S.pomo.running) pomoSetPhase(S.pomo.phase); save(); render(); toast('Back to 25 / 5 / 15'); break;
+    case 'quick-log': openQuickLog(); break;
+    case 'edit-session': { const s = S.sessions.find(x => x.id === id); if (s) openSessionModal({ title: 'Edit session', id, ...s }); break; }
+    case 'del-session': {
+      const i = S.sessions.findIndex(x => x.id === id); if (i < 0) break;
+      const [gone] = S.sessions.splice(i, 1); save(); render();
+      toast('Session deleted', () => { S.sessions.splice(i, 0, gone); save(); render(); }); break;
+    }
+    case 'log-more': logDays += 30; render(); break;
+    case 'rev-ok': reviewResult(id, true); break;
+    case 'rev-fail': reviewResult(id, false); break;
+    case 'rev-quiz': aiQuiz(id); break;
+    case 'rev-snooze': { const r = S.reviews.find(x => x.id === id); if (r) { r.due = addDays(today(), 1); save(); render(); toast('Moved to tomorrow'); } break; }
+    case 'rev-del': {
+      const i = S.reviews.findIndex(x => x.id === id); if (i < 0) break;
+      const [gone] = S.reviews.splice(i, 1); save(); render();
+      toast('Topic removed from reviews', () => { S.reviews.splice(i, 0, gone); save(); render(); }); break;
+    }
+    case 'add-review': openAddReview(); break;
+    case 'export-ics': exportICS(); break;
+    case 'enable-notif': enableNotifications(); break;
+    case 'disable-notif': S.settings.notify = false; save(); render(); break;
+    case 'week-prev': weekOffset--; render(); break;
+    case 'week-next': weekOffset = Math.min(0, weekOffset + 1); render(); break;
+    case 'add-subject': openSubjectModal(); break;
+    case 'edit-subject': openSubjectModal(id); break;
+    case 'sample-subject':
+      S.subjects.push({ id: uid(), name: 'Mathematics', weekly: 90, subs: [{ id: uid(), name: 'Theory', weekly: 30 }, { id: uid(), name: 'Practice problems', weekly: 30 }, { id: uid(), name: 'Past papers', weekly: 30 }] });
+      save(); render(); toast('Example added'); break;
+    case 'log-for': openQuickLog(id); break;
+    case 'timer-for': S.sw.subjectId = id; S.sw.subId = ''; save(); go('timer'); break;
+    case 'range': rangeDays = +a.dataset.n; render(); break;
+    case 'toggle-table': showTable = !showTable; render(); break;
+    case 'cal-prev': case 'cal-next': {
+      const [y, m] = (calMonth || today().slice(0, 7)).split('-').map(Number);
+      const d = new Date(y, m - 1 + (a.dataset.act === 'cal-next' ? 1 : -1), 1);
+      calMonth = `${d.getFullYear()}-${pad(d.getMonth() + 1)}`; render(); break;
+    }
+    case 'ai-insights': aiInsights(a); break;
+    case 'test-sound': unlockAudio(); beep('done'); break;
+    case 'test-ai': {
+      const out = $('#aiTest'); out.textContent = 'Testing…';
+      gemini('Reply with exactly: OK').then(() => { out.textContent = '✓ Key works'; }).catch(err => { out.textContent = '✗ ' + err.message; });
+      break;
+    }
+    case 'export-json': exportJSON(); break;
+    case 'reset-all':
+      if (confirm('Erase ALL StudyLab data in this browser? Export a backup first if you want to keep it.') && confirm('Really erase everything? This cannot be undone.')) { localStorage.removeItem(KEY); S = load(); render(); toast('All data erased'); }
+      break;
+  }
+});
+$('#bellBtn').addEventListener('click', () => go('reviews'));
+$('#themeBtn').addEventListener('click', () => { S.settings.theme = S.settings.theme === 'dark' ? 'light' : 'dark'; save(); render(); });
+$('#backupBtn').addEventListener('click', exportJSON);
+
+// two-way bindings for live inputs (no re-render while typing)
+document.addEventListener('input', e => {
+  const el = e.target;
+  if (el.dataset.bind) {
+    const [obj, key] = el.dataset.bind.split('.');
+    S[obj][key] = el.type === 'checkbox' ? el.checked : el.value; save();
+  }
+  if (el.dataset.settingText !== undefined) { S.settings[el.dataset.settingText] = el.value.trim(); save(); }
+});
+document.addEventListener('change', e => {
+  const el = e.target;
+  if (el.dataset.bind && el.type === 'checkbox') { const [o, k] = el.dataset.bind.split('.'); S[o][k] = el.checked; save(); }
+  if (el.dataset.settingNum) {
+    const k = el.dataset.settingNum, v = clamp(+el.value || 0, +el.min || 0, +el.max || 999);
+    const untouched = !S.pomo.running && (S.pomo.remaining == null || S.pomo.remaining === pomoPhaseDur());
+    S.settings[k] = k === 'dailyGoal' ? v : Math.round(v); el.value = S.settings[k];
+    if (['focus', 'short', 'long'].includes(k) && untouched) pomoSetPhase(S.pomo.phase);
+    save(); toast('Saved'); if (current === 'pomo') render();
+  }
+  if (el.dataset.settingBool) { S.settings[el.dataset.settingBool] = el.checked; save(); }
+  if (el.dataset.settingSel) { S.settings[el.dataset.settingSel] = +el.value; save(); toast('Saved'); }
+  if (el.dataset.settingText !== undefined) { if (el.dataset.settingText === 'reminderTime') { S.lastNotified = ''; } save(); toast('Saved'); if (el.dataset.settingText === 'name') render(); }
+  if (el.dataset.actInput === 'intervals') {
+    const arr = el.value.split(/[,\s]+/).map(Number).filter(n => n > 0 && n < 1000);
+    const iv = [...new Set(arr)].sort((a, b) => a - b);
+    if (!iv.length) { toast('Enter days like 1, 3, 7, 14, 30'); el.value = S.settings.intervals.join(', '); return; }
+    S.settings.intervals = iv; el.value = iv.join(', ');
+    S.reviews.forEach(r => { if (r.stage >= iv.length) { r.mastered = true; } });
+    save(); toast('Review schedule saved');
+  }
+  const ss = el.closest('[data-subject-select]'), sb = el.closest('[data-sub-select]');
+  if (ss && (ss.dataset.subjectSelect === 'sw' || ss.dataset.subjectSelect === 'pomo')) { const o = ss.dataset.subjectSelect; S[o].subjectId = ss.value; S[o].subId = ''; save(); }
+  if (sb && (sb.dataset.subSelect === 'sw' || sb.dataset.subSelect === 'pomo')) { const o = sb.dataset.subSelect; S[o].subId = sb.value; save(); }
+});
+
+function openQuickLog(subjectId = '') {
+  openModal({
+    title: 'New entry',
+    body: `<div class="form-grid">
+      <label class="field full"><span>Date</span><input type="date" name="date" value="${today()}" max="${today()}"></label>
+      <label class="field"><span>Hours</span><input type="number" name="h" min="0" max="24" placeholder="0"></label>
+      <label class="field"><span>Minutes</span><input type="number" name="m" min="0" max="59" placeholder="0"></label>
+      ${subjectFields('q', subjectId)}
+      <label class="field full"><span>Topic</span><input name="topic" placeholder="What did you study?" autocomplete="off"></label>
+      <label class="field full"><span>Notes</span><textarea name="notes" placeholder="Key points"></textarea></label>
+      <label class="check full"><input type="checkbox" name="review" checked> Remind me to recall this</label></div>`,
+    footer: `<button type="button" class="btn ghost" data-close>Cancel</button><button type="submit" class="btn">Save</button>`,
+    onSubmit: f => {
+      const secs = (+f.get('h') || 0) * 3600 + (+f.get('m') || 0) * 60;
+      if (!secs) { toast('Add the time you spent'); return true; }
+      const d = f.get('date') || today();
+      addSession({ date: d, start: d === today() ? Date.now() : parseD(d).getTime() + 12 * 3600000, seconds: secs, source: 'manual', subjectId: f.get('qsubject'), subId: f.get('qsub'), topic: f.get('topic') || '', notes: f.get('notes') || '' }, !!f.get('review'));
+      toast(`Saved ${fmtHM(secs)}`); render();
+    },
+  });
+}
+function openAddReview() {
+  openModal({
+    title: 'Add a topic to review',
+    body: `<div class="form-grid">
+      <label class="field full"><span>Topic</span><input name="topic" placeholder="e.g. Krebs cycle" autocomplete="off"></label>
+      ${subjectFields('r')}
+      <label class="field"><span>Studied on</span><input type="date" name="date" value="${today()}" max="${today()}"></label>
+      <label class="field full"><span>Notes</span><textarea name="notes" placeholder="What you need to remember"></textarea></label></div>`,
+    footer: `<button type="button" class="btn ghost" data-close>Cancel</button><button type="submit" class="btn">Add</button>`,
+    onSubmit: f => {
+      const topic = (f.get('topic') || '').trim();
+      if (!topic) { toast('Enter a topic'); return true; }
+      addReview({ studied: f.get('date') || today(), subjectId: f.get('rsubject'), subId: f.get('rsub'), topic, notes: f.get('notes') || '' });
+      save(); render(); toast('Added to reviews');
+    },
+  });
+}
+
+document.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.matches('.li-main[data-act]')) e.target.click(); });
+// keyboard: Space toggles the visible timer
+document.addEventListener('keydown', e => {
+  if (e.code !== 'Space' || !$('#modal').hidden) return;
+  if (e.target.closest('input, textarea, select, button, [contenteditable]')) return;
+  if (current === 'timer') { e.preventDefault(); unlockAudio(); swToggle(); }
+  else if (current === 'pomo') { e.preventDefault(); pomoToggle(); }
+});
+
+/* ================= tick ================= */
+let lastDay = today(), lastMinute = -1;
+function tick() {
+  const now = new Date();
+  $('#clockTime').textContent = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
+  $('#clockDate').textContent = `${now.getDate()} ${MON[now.getMonth()]}, ${DOW[now.getDay()]}`;
+  // phase completion
+  if (S.pomo.running && Date.now() >= S.pomo.endTs) { pomoComplete(Date.now() - S.pomo.endTs > 60000); return; }
+  const sw = fmtHMS(swElapsed()), pr = fmtMS(pomoRemaining()), live = fmtHM(todayLive());
+  $$('[data-live="sw"]').forEach(el => { el.textContent = sw; });
+  $$('[data-live="pomo"]').forEach(el => { el.textContent = pr; });
+  $$('[data-live="today-big"]').forEach(el => { el.textContent = live; });
+  const prog = $('#pomoProg');
+  if (prog) { const C = +prog.dataset.c, dur = pomoPhaseDur(); prog.style.strokeDashoffset = C * (1 - (dur - pomoRemaining()) / dur); }
+  document.title = S.sw.running ? `${sw} Study timer` : S.pomo.running ? `${pr} ${phaseName(S.pomo.phase)}` : 'StudyLab';
+  if (now.getMinutes() !== lastMinute) {
+    lastMinute = now.getMinutes();
+    checkMorningReminder();
+    if (today() !== lastDay) { lastDay = today(); render(); }
+  }
+}
+setInterval(tick, 500);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(); });
+let rT; window.addEventListener('resize', () => { clearTimeout(rT); rT = setTimeout(() => { if (current === 'progress' && !showTable) drawDailyChart($('#dailyChart'), Array.from({ length: rangeDays }, (_, i) => { const k = addDays(today(), -(rangeDays - 1 - i)); return { k, ...dayTotals(k) }; })); }, 150); });
+window.addEventListener('hashchange', () => { const id = location.hash.slice(1); if (id !== current) go(id); });
+
+// boot: if a Pomodoro phase ended while the page was closed, finish it (without auto-starting the next one)
+if (S.pomo.running && Date.now() >= S.pomo.endTs) pomoComplete(true);
+render();
+
+// installable app + offline support (only when served over http/https)
+if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
+  window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+}

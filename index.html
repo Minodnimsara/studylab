@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>StudyLab</title>
+  <meta name="description" content="Track study time, Pomodoro focus, spaced repetition reviews and weekly subject targets." />
+  <link rel="icon" href="icon.svg" type="image/svg+xml" />
+  <meta name="theme-color" content="#eeece7" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#101011" media="(prefers-color-scheme: dark)" />
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="StudyLab" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="style.css?v=11" />
+</head>
+<body>
+  <div class="bg" aria-hidden="true"><span class="cloud c1"></span><span class="cloud c2"></span><span class="cloud c3"></span><span class="dune"></span></div>
+
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand"><span class="brand-mark" aria-hidden="true"></span><span>StudyLab</span></div>
+      <nav class="nav" id="nav" aria-label="Main"></nav>
+      <div class="side-widget" id="sideWidget"></div>
+      <div class="side-foot">
+        <button class="link-btn" id="backupBtn" type="button">⬇ Backup data</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="title-wrap">
+          <h1 id="pageTitle">Your Study Space</h1>
+          <p id="pageSub">Everything about today at a glance</p>
+        </div>
+        <div class="top-pills">
+          <div class="clock"><strong id="clockTime">--:--</strong><small id="clockDate">—</small></div>
+          <button class="pill-btn bell" id="bellBtn" type="button" title="Today's reviews" aria-label="Today's reviews">
+            <svg class="i" viewBox="0 0 24 24"><path d="M6 8a6 6 0 1 1 12 0c0 7 3 8 3 8H3s3-1 3-8"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+            <span class="badge" id="bellBadge" hidden>0</span>
+          </button>
+          <button class="theme-toggle" id="themeBtn" type="button" title="Toggle dark mode" aria-label="Toggle dark mode"><span></span></button>
+        </div>
+      </header>
+
+      <div id="banner"></div>
+
+      <section class="tab" id="tab-home" data-tab="home"></section>
+      <section class="tab" id="tab-timer" data-tab="timer" hidden></section>
+      <section class="tab" id="tab-pomo" data-tab="pomo" hidden></section>
+      <section class="tab" id="tab-log" data-tab="log" hidden></section>
+      <section class="tab" id="tab-reviews" data-tab="reviews" hidden></section>
+      <section class="tab" id="tab-targets" data-tab="targets" hidden></section>
+      <section class="tab" id="tab-progress" data-tab="progress" hidden></section>
+      <section class="tab" id="tab-settings" data-tab="settings" hidden></section>
+    </main>
+  </div>
+
+  <div class="mini-player" id="miniPlayer" hidden></div>
+  <nav class="tabbar" id="tabbar" aria-label="Main"></nav>
+
+  <div class="modal-wrap" id="modal" hidden>
+    <form class="modal" id="modalForm" novalidate>
+      <div class="modal-head">
+        <h3 id="modalTitle">Title</h3>
+        <button type="button" class="icon-btn sm" data-close aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body" id="modalBody"></div>
+      <div class="modal-foot" id="modalFoot"></div>
+    </form>
+  </div>
+
+  <div class="tooltip" id="tooltip" role="tooltip" hidden></div>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="app.js?v=12"></script>
+</body>
+</html>
