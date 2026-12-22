@@ -551,78 +551,206 @@ const phaseName = p => (p === 'focus' ? 'Focus' : p === 'short' ? 'Short break' 
 
 /* ================= Render: Home ================= */
 let homeIntro = true;
+const fmtLong = sec => { sec = Math.max(0, Math.round(sec)); const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60); return h ? `${h} hr ${m} min` : `${m} min`; };
+const fmtClock = sec => { sec = Math.max(0, Math.floor(sec)); return `${pad(Math.floor(sec / 3600))}:${pad(Math.floor((sec % 3600) / 60))}`; };
+const initial = s => (String(s || '?').trim().charAt(0) || '?').toUpperCase();
+const SUBJ_COLORS = ['var(--s1)', 'var(--s2)', 'var(--s3)'];
+
+/* Round dial with minute ticks, progress arc and a knob (Time Tracker style). kind: 'today' | 'pomo' */
+const DIAL_R = 138;
+const dialKnob = p => { const a = p * 2 * Math.PI - Math.PI / 2; return [(150 + DIAL_R * Math.cos(a)).toFixed(1), (150 + DIAL_R * Math.sin(a)).toFixed(1)]; };
+function dialPct(kind) {
+  if (kind === 'pomo') { const d = pomoPhaseDur(); return clamp((d - pomoRemaining()) / d, 0, 1); }
+  return clamp(todayLive() / (S.settings.dailyGoal * 3600), 0, 1);
+}
+function dial(kind, center) {
+  const C = 2 * Math.PI * DIAL_R, p = dialPct(kind), [kx, ky] = dialKnob(p);
+  const ticks = Array.from({ length: 60 }, (_, i) => {
+    const a = (i / 60) * 2 * Math.PI - Math.PI / 2, r = 94;
+    return `<circle class="tk ${i % 5 ? '' : 'major'}" cx="${(150 + r * Math.cos(a)).toFixed(1)}" cy="${(150 + r * Math.sin(a)).toFixed(1)}" r="${i % 5 ? 0.9 : 1.7}"/>`;
+  }).join('');
+  return `<div class="dial" data-dial="${kind}"><svg viewBox="0 0 300 300" aria-hidden="true">
+    <circle class="d-track" cx="150" cy="150" r="${DIAL_R}"/><circle class="d-disc" cx="150" cy="150" r="106"/>${ticks}
+    <circle class="d-prog" cx="150" cy="150" r="${DIAL_R}" stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - p)}" transform="rotate(-90 150 150)"/>
+    <circle class="d-knob" cx="${kx}" cy="${ky}" r="9"/></svg><div class="d-center">${center}</div></div>`;
+}
+function updateDials() {
+  const C = 2 * Math.PI * DIAL_R;
+  $$('[data-dial]').forEach(d => {
+    const p = dialPct(d.dataset.dial), [x, y] = dialKnob(p);
+    d.querySelector('.d-prog').style.strokeDashoffset = C * (1 - p);
+    const k = d.querySelector('.d-knob'); k.setAttribute('cx', x); k.setAttribute('cy', y);
+  });
+}
+
+/* 270° gauge for the activity-rings card */
+function gauge(p, label, value, color) {
+  const r = 34, C = 2 * Math.PI * r, arc = C * 0.75, f = arc * clamp(p, 0, 1);
+  return `<div class="gauge"><div class="g-ring"><svg viewBox="0 0 84 84" aria-hidden="true">
+    <circle cx="42" cy="42" r="${r}" class="g-track" stroke-dasharray="${arc} ${C}" transform="rotate(135 42 42)"/>
+    ${f > 0 ? `<circle cx="42" cy="42" r="${r}" class="g-fill" style="stroke:${color}" stroke-dasharray="${f} ${C}" transform="rotate(135 42 42)"/>` : ''}</svg>
+    <strong>${value}</strong></div><span>${label}</span></div>`;
+}
+
+/* seconds studied in each hour of day k (timer + Pomodoro sessions, plus a running timer) */
+function hourBins(k) {
+  const bins = Array(24).fill(0);
+  const add = (start, sec) => {
+    let t = start; const end = start + sec * 1000;
+    while (t < end) {
+      const d = new Date(t);
+      if (dkey(d) !== k) { t = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime(); continue; }
+      const next = new Date(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours() + 1).getTime();
+      const stop = Math.min(next, end);
+      bins[d.getHours()] += (stop - t) / 1000; t = stop;
+    }
+  };
+  S.sessions.filter(s => s.source !== 'manual' && Math.abs(diffDays(k, s.date)) <= 1).forEach(s => add(s.start, s.seconds));
+  if (k === today() && S.sw.running) add(S.sw.startTs, (Date.now() - S.sw.startTs) / 1000);
+  return bins;
+}
+
+/* Gantt-style sessions timeline for the last 4 days */
+function timelineHTML() {
+  const t = today(), days = [0, 1, 2, 3].map(i => addDays(t, -i));
+  const hOf = ts => { const d = new Date(ts); return d.getHours() + d.getMinutes() / 60; };
+  const rows = days.map(k => {
+    const items = S.sessions.filter(s => s.date === k && s.source !== 'manual').map(s => {
+      const a = hOf(s.start); return { a, b: Math.min(24, a + s.seconds / 3600), c: SRC[s.source].color, tip: `${s.topic || subjLabel(s.subjectId, s.subId)}, ${timeOf(s.start)}, ${fmtHM(s.seconds)}` };
+    });
+    if (k === t && S.sw.running) { const a = hOf(S.sw.startTs - S.sw.acc * 1000); items.push({ a, b: Math.max(a + 0.05, hOf(Date.now())), c: SRC.stopwatch.color, tip: 'Running now', live: true }); }
+    return { k, items };
+  });
+  const all = rows.flatMap(r => r.items);
+  let lo = all.length ? Math.floor(Math.min(...all.map(i => i.a))) : 8, hi = all.length ? Math.ceil(Math.max(...all.map(i => i.b))) : 20;
+  if (hi - lo < 6) { const mid = (lo + hi) / 2; lo = Math.max(0, Math.floor(mid - 3)); hi = Math.min(24, lo + 6); lo = hi - 6; }
+  const span = hi - lo, step = span > 12 ? 3 : span > 7 ? 2 : 1;
+  const x = h => ((h - lo) / span) * 100;
+  const lbl = h => { const hh = h % 24; return hh === 0 ? '12 am' : hh === 12 ? '12 pm' : hh < 12 ? `${hh} am` : `${hh - 12} pm`; };
+  const ticks = []; for (let h = Math.ceil(lo / step) * step; h <= hi; h += step) ticks.push(h);
+  const dayName = k => (k === t ? 'Today' : k === addDays(t, -1) ? 'Yesterday' : `${DOW[parseD(k).getDay()]} ${parseD(k).getDate()}`);
+  return `<div class="tl">
+    <div class="tl-labels">${rows.map(r => `<span>${dayName(r.k)}</span>`).join('')}</div>
+    <div class="tl-plot">${ticks.map(h => `<i class="tl-grid" style="left:${x(h)}%"></i>`).join('')}
+      ${rows.map(r => `<div class="tl-track" data-tip-day="${r.k}">${r.items.map(i => `<i class="tl-bar ${i.live ? 'live' : ''}" style="left:${x(i.a)}%;width:${Math.max(0.5, x(i.b) - x(i.a))}%;--c:${i.c}" title="${esc(i.tip)}"><b></b></i>`).join('')}</div>`).join('')}
+      ${ticks.map(h => `<span class="tl-tick" style="left:${x(h)}%">${lbl(h)}</span>`).join('')}
+    </div></div>`;
+}
+
 function renderHome() {
   setTimeout(() => { homeIntro = false; }, 0);
-  const t = today();
-  const goal = S.settings.dailyGoal * 3600;
-  const ws = weekStartKey();
-  const wp = weekProgress(ws);
+  const t = today(), td = parseD(t), goal = S.settings.dailyGoal * 3600, every = S.settings.every;
+  const ws = weekStartKey(), wp = weekProgress(ws);
   const wDone = wp.reduce((a, s) => a + s.done, 0), wTarget = wp.reduce((a, s) => a + s.weekly * 3600, 0);
-  const due = reviewsDue();
-  const days = []; for (let i = 6; i >= 0; i--) days.push(addDays(t, -i));
-  const live = todayLive();
-  const vals = days.map(k => (k === t ? live : dayTotals(k).total));
-  const maxV = Math.max(goal, ...vals, 3600);
-  const thisWeek = sumRange(ws, t), lastWeek = sumRange(addDays(ws, -7), addDays(t, -7));
-  const td = parseD(t);
-  const lmEnd = new Date(td.getFullYear(), td.getMonth(), 0).getDate();
-  const thisMonth = sumRange(t.slice(0, 8) + '01', t);
-  const lastMonth = sumRange(dkey(new Date(td.getFullYear(), td.getMonth() - 1, 1)), dkey(new Date(td.getFullYear(), td.getMonth() - 1, Math.min(td.getDate(), lmEnd))));
-  const chg = (a, b) => { const p = b > 0 ? Math.round(((a - b) / b) * 100) : a > 0 ? 100 : 0; return `<span class="chg ${p < 0 ? 'down' : ''}">${p > 0 ? '+' : ''}${p}%</span>`; };
-  const recent = [...S.sessions].sort((a, b) => b.start - a.start).slice(0, 5);
+  const due = reviewsDue(), live = todayLive(), thisWeek = sumRange(ws, t);
+  const nPomo = pomoCountToday();
+  const reviewedToday = S.reviews.filter(r => r.history.some(h => h.date === t)).length;
+  const recallP = due.length ? reviewedToday / (reviewedToday + due.length) : (S.reviews.length ? 1 : 0);
+  const swOn = S.sw.running || S.sw.acc > 0;
+
+  // today by subject
+  const bySubj = {};
+  S.sessions.filter(s => s.date === t).forEach(s => { const n = subjOf(s.subjectId)?.name || 'General'; bySubj[n] = (bySubj[n] || 0) + s.seconds; });
+  const topToday = Object.entries(bySubj).sort((a, b) => b[1] - a[1]).slice(0, 2);
+
+  // week by subject (split bar)
+  const wk = {}; weekSessions(ws).forEach(s => { const n = subjOf(s.subjectId)?.name || 'General'; wk[n] = (wk[n] || 0) + s.seconds; });
+  const wkSorted = Object.entries(wk).filter(([n]) => n !== 'General').sort((a, b) => b[1] - a[1]);
+  const segs = wkSorted.slice(0, 3).map(([n, v], i) => ({ n, v, c: SUBJ_COLORS[i] }));
+  const rest = wkSorted.slice(3).reduce((a, [, v]) => a + v, 0) + (wk.General || 0);
+  if (rest > 0) segs.push({ n: wkSorted.length > 3 ? 'Other' : 'General', v: rest, c: 'var(--seg-rest)' });
+  const wkTotal = segs.reduce((a, s) => a + s.v, 0);
+
+  // hours today
+  const bins = hourBins(t), H0 = 6, hrs = bins.slice(H0), maxBin = 3600, nowH = new Date().getHours();
+  const peak = bins.indexOf(Math.max(...bins));
+  const peakLbl = h => (h === 0 ? '12 AM' : h === 12 ? '12 PM' : h < 12 ? `${h} AM` : `${h - 12} PM`);
+
+  const recent = [...S.sessions].sort((a, b) => b.start - a.start).slice(0, 4);
 
   $('#tab-home').innerHTML = `
-  <div class="grid g-3 home-top">
-    <div class="card">
-      <div class="card-head"><span class="card-title">Today</span>${goBtn('progress', 'Open progress')}</div>
-      <div class="big-num" data-live="today-big">${fmtHM(live)}</div>
-      <div class="mt-16">${bar(live / goal)}</div>
-      <div class="row between mt-8 card-sub"><span>Goal ${S.settings.dailyGoal}h</span><span>${streak()} day streak</span></div>
-      <div class="quick mt-16">${S.sw.running || S.sw.acc > 0 ? `<button class="btn" data-go="timer" type="button">Open timer</button>` : `<button class="btn" data-act="sw-start-go" type="button">${icf('play')}Start timer</button>`}
-        ${S.pomo.running ? `<button class="btn ghost" data-go="pomo" type="button">Open focus</button>` : `<button class="btn ghost" data-act="pomo-start-go" type="button">Focus ${S.settings.focus}m</button>`}</div>
+  <div class="bento">
+    <div class="card w-date">
+      <div class="wd-top"><span class="wd-num">${td.getDate()}</span><div><strong>${['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][td.getDay()]}</strong><small>${MON[td.getMonth()]} ${td.getFullYear()}</small></div></div>
+      <button class="wd-event" data-go="reviews" type="button"><strong>${due.length ? esc(due[0].topic) : 'Nothing to recall'}</strong><small>${due.length ? `Recall today${due.length > 1 ? `, +${due.length - 1} more` : ''}` : 'You are all caught up'}</small></button>
     </div>
-    <div class="card lime">
-      <div class="card-head"><span class="card-title">This week</span><span class="card-sub">${fmtShort(ws)} – ${fmtShort(addDays(ws, 6))}</span></div>
-      ${wTarget ? `<div class="row wk" style="gap:16px">${ring(wDone / wTarget, 76, 7, Math.round((wDone / wTarget) * 100) + '%')}
-        <div><div class="big-num" style="font-size:30px">${fmtH(wDone)}</div><div class="card-sub mt-8">of ${fmtH(wTarget, 0)}, ${fmtH(Math.max(0, wTarget - wDone))} to go</div></div></div>`
-        : `<p class="card-sub">Set weekly hour targets for your subjects.</p><button class="btn sm mt-16" data-go="targets" type="button">Set targets</button>`}
-    </div>
-    <div class="card clickable" data-go="reviews">
-      <div class="card-head"><span class="card-title">Recall today</span><span class="card-sub">${due.length ? due.length + ' topic' + (due.length > 1 ? 's' : '') : ''}</span></div>
-      ${due.length ? `<div class="num-list">${due.slice(0, 3).map(r => `<div class="ni"><span>${esc(r.topic)}</span></div>`).join('')}${due.length > 3 ? `<div class="card-sub">+${due.length - 3} more</div>` : ''}</div>`
-        : `<p class="card-sub">Nothing due. Topics you log come back here on day ${S.settings.intervals.slice(0, 3).join(', ')}…</p>`}
-    </div>
-  </div>
 
-  <div class="card black mt-16">
-    <div class="card-head"><span class="card-title">Last 7 days</span><span class="card-sub">Goal ${S.settings.dailyGoal}h</span></div>
-    <div class="chart-split">
-      <div class="mini-bars-wrap"><div class="mini-bars ${homeIntro ? 'intro' : ''}">
-        ${days.map((k, i) => `<div class="mb ${k === t ? 'today' : ''} ${vals[i] === 0 ? 'empty' : ''}" data-tip-day="${k}" style="--i:${i}"><div class="ba"><div class="pillbar" style="height:${Math.max(4, (vals[i] / maxV) * 100)}%"></div></div><span>${DOW[parseD(k).getDay()].slice(0, 2)}</span></div>`).join('')}
-        <div class="goal-line" style="bottom:calc(24px + (100% - 24px) * ${(goal / maxV).toFixed(4)})"></div>
-      </div></div>
-      <div class="delta-stack">
-        <div class="delta"><div class="val">${fmtHM(thisWeek)}</div><div class="lbl">this week${chg(thisWeek, lastWeek)}</div></div>
-        <div class="delta"><div class="val">${fmtHM(thisMonth)}</div><div class="lbl">this month${chg(thisMonth, lastMonth)}</div></div>
+    <div class="card w-total">
+      <span class="w-label">Total time today</span>
+      <div class="w-big" data-live="today-long">${fmtLong(live)}</div>
+      ${topToday.length ? `<div class="sj-list">${topToday.map(([n, v], i) => `<div class="sj"><span class="tile" style="--c:${SUBJ_COLORS[i]}">${esc(initial(n))}</span><div><strong>${esc(n)}</strong><small>${fmtHM(v)}</small></div></div>`).join('')}</div>`
+        : `<p class="w-hint">Start the timer and your subjects show up here.</p>`}
+      ${swOn ? `<button class="strip" data-go="timer" type="button">Open timer</button>` : `<button class="strip" data-act="sw-start-go" type="button">Start timer</button>`}
+    </div>
+
+    <div class="card black w-rings">
+      <div class="wr-head"><span class="dot"></span>${streak()} day streak</div>
+      <div class="gauges">
+        ${gauge(live / goal, 'Today', fmtHM(live), 'var(--g1)')}
+        ${gauge(nPomo / every, 'Focus', `${nPomo}/${every}`, 'var(--g2)')}
+        ${gauge(recallP, 'Recall', due.length ? `${due.length} left` : S.reviews.length ? 'Done' : '–', 'var(--g3)')}
+        ${gauge(wTarget ? wDone / wTarget : 0, 'Week', wTarget ? Math.round((wDone / wTarget) * 100) + '%' : '–', 'var(--g4)')}
       </div>
     </div>
-  </div>
 
-  <div class="grid g-2 mt-16">
-    <div class="card">
-      <div class="card-head"><span class="card-title">Recent</span><button class="btn ghost sm" data-act="quick-log" type="button">${ic('plus')}Log study</button></div>
-      ${recent.length ? `<div class="list">${recent.map(s => sessionRow(s)).join('')}</div>` : `<div class="empty">Nothing logged yet. Start a timer or log your study.</div>`}
+    <div class="card black w-tracker">
+      <div class="row between" style="align-items:flex-start"><div><div class="w-title">Time tracker</div><div class="w-sub">Week total: <b>${fmtH(thisWeek)}</b></div></div>
+        ${S.sw.running ? `<span class="pill-live"><span class="dot"></span><span data-live="sw">${fmtHMS(swElapsed())}</span></span>` : swOn ? `<span class="pill-live off">Paused</span>` : `<span class="pill-live off">Goal ${S.settings.dailyGoal}h</span>`}</div>
+      ${dial('today', `<strong data-live="today-hm">${fmtClock(live)}</strong><small>hours today</small>`)}
+      <div class="ctl-row">
+        <div class="row" style="gap:10px">
+          <button class="sq-ctl white" data-act="sw-toggle" type="button" aria-label="${S.sw.running ? 'Pause' : 'Start'} study timer">${icf(S.sw.running ? 'pause' : 'play')}</button>
+          <button class="sq-ctl" data-act="sw-stop" type="button" aria-label="Stop and save" title="Stop and save" ${swOn ? '' : 'disabled'}>${icf('stop')}</button>
+        </div>
+        <button class="sq-ctl lime" data-act="quick-log" type="button" aria-label="Add time"><span class="bubble">Add time</span>${ic('plus')}</button>
+      </div>
     </div>
-    <div class="card">
-      <div class="card-head"><span class="card-title">Subjects this week</span>${goBtn('targets', 'Open weekly targets')}</div>
-      ${wp.length ? `<div class="stack" style="gap:16px">${wp.map(s => `<div class="subcat"><div class="row between"><span>${esc(s.name)}</span><small>${fmtH(s.done)} / ${s.weekly}h</small></div>${bar(s.done / (s.weekly * 3600 || 1))}</div>`).join('')}</div>`
-        : `<div class="empty">No subjects yet.</div><button class="btn sm" data-act="add-subject" type="button">${ic('plus')}Add subject</button>`}
+
+    <div class="card w-timeline">
+      <div class="card-head"><span class="w-title">Study sessions</span><button class="icon-btn" data-go="progress" type="button" aria-label="Open progress">${ic('arrow')}</button></div>
+      ${timelineHTML()}
+      <div class="legend-row mt-16">${['stopwatch', 'pomodoro'].map(s => `<span><i class="sw" style="background:${SRC[s].color}"></i>${SRC[s].label}</span>`).join('')}<span class="muted">Manual entries have no clock time</span></div>
+    </div>
+
+    <div class="card w-week">
+      <div class="card-head"><div><div class="w-title">This week</div><div class="w-sub">${fmtH(thisWeek)}${wTarget ? ` of ${fmtH(wTarget, 0)}` : ''}</div></div><button class="link-btn" data-go="targets" type="button">Targets ${ic('right')}</button></div>
+      <div class="wk-pills">${Array.from({ length: 7 }, (_, i) => addDays(ws, i)).map(k => {
+        const v = k === t ? live : dayTotals(k).total;
+        return `<div class="wk-pill ${k === t ? 'today' : ''} ${k > t ? 'future' : ''}" data-tip-day="${k}"><i class="wk-fill" style="height:${clamp(v / goal, 0, 1) * 100}%"></i><span class="wk-dot ${v > 0 ? 'on' : ''}"></span><small>${DOW[parseD(k).getDay()].charAt(0)}</small><b>${parseD(k).getDate()}</b></div>`;
+      }).join('')}</div>
+    </div>
+
+    <div class="card w-split">
+      <span class="w-label">Week by subject</span>
+      <div class="w-big">${fmtH(wkTotal)}</div>
+      ${segs.length ? `<div class="split-lbls">${segs.map(s => `<span style="flex:${s.v}">${Math.round((s.v / wkTotal) * 100) >= 8 ? Math.round((s.v / wkTotal) * 100) + '%' : ''}</span>`).join('')}</div>
+        <div class="split-bar">${segs.map(s => `<i style="flex:${s.v};background:${s.c}" title="${esc(s.n)}: ${fmtHM(s.v)}"></i>`).join('')}</div>
+        <div class="legend-row mt-16">${segs.map(s => `<span><i class="sw" style="background:${s.c}"></i>${esc(s.n)} <span class="muted">${fmtHM(s.v)}</span></span>`).join('')}</div>`
+        : `<p class="w-hint">${S.subjects.length ? 'No study logged this week yet.' : 'Add subjects to see where your week goes.'}</p>${S.subjects.length ? '' : `<button class="btn sm mt-16" data-act="add-subject" type="button">${ic('plus')}Add subject</button>`}`}
+    </div>
+
+    <div class="card black w-hours">
+      <div class="row between"><span class="w-title">Today by hour</span><span class="w-sub">${bins[peak] >= 60 ? `Peak ${peakLbl(peak)}` : 'No timer yet'}</span></div>
+      <div class="hours">${hrs.map((v, i) => `<i class="${i + H0 === nowH ? 'now' : ''}" title="${peakLbl(i + H0)}: ${fmtHM(v)}"><b style="height:${clamp(v / maxBin, 0, 1) * 100}%"></b></i>`).join('')}</div>
+      <div class="hours-axis"><span>6 AM</span><span>12 PM</span><span>6 PM</span><span>12 AM</span></div>
+    </div>
+
+    <div class="card w-recall">
+      <div class="card-head"><span class="w-title">Recall today ${due.length ? `<span class="count-pill">${due.length}</span>` : ''}</span><button class="link-btn" data-act="add-review" type="button">${ic('plus')}Add</button></div>
+      ${due.length ? `<div class="ios-list">${due.slice(0, 3).map(r => { const late = diffDays(r.due, t); return `<button class="ios-row" data-go="reviews" type="button"><span class="tile">${esc(initial(subjOf(r.subjectId)?.name || r.topic))}</span><span class="ir-main"><strong>${esc(r.topic)}</strong><small>${esc(subjLabel(r.subjectId, r.subId))}</small></span>${late > 0 ? `<span class="badge-red">${late}d late</span>` : ''}<span class="chev">${ic('right')}</span></button>`; }).join('')}</div>`
+        : `<p class="w-hint">Nothing due. Topics you log come back here on day ${S.settings.intervals.slice(0, 3).join(', ')}…</p>`}
+    </div>
+
+    <div class="card w-recent">
+      <div class="card-head"><span class="w-title">Recent</span><button class="link-btn" data-act="quick-log" type="button">${ic('plus')}Log</button></div>
+      ${recent.length ? `<div class="list">${recent.map(s => sessionRow(s)).join('')}</div>` : `<p class="w-hint">Nothing logged yet. Start a timer or log your study.</p>`}
     </div>
   </div>`;
 }
 function sumRange(a, b) { return S.sessions.filter(s => s.date >= a && s.date <= b).reduce((x, s) => x + s.seconds, 0); }
 function sessionRow(s, withActions = false) {
   return `<div class="li ${withActions ? 'editable' : ''}">
+    <span class="tile" style="--c:${SRC[s.source].color}">${esc(initial(subjOf(s.subjectId)?.name || s.topic || 'G'))}</span>
     <div class="li-main" ${withActions ? `data-act="edit-session" data-id="${s.id}" role="button" tabindex="0" aria-label="Edit ${esc(s.topic || 'session')}"` : ''}><strong>${esc(s.topic || subjLabel(s.subjectId, s.subId))}</strong>
       <small><span class="dot" style="background:${SRC[s.source].color}" title="${SRC[s.source].label}"></span>${esc(subjLabel(s.subjectId, s.subId))}${s.source !== 'manual' ? ', ' + timeOf(s.start) : ''}${withActions ? '' : ', ' + relDay(s.date)}</small></div>
     ${withActions ? `<div class="entry-actions"><button class="icon-btn bare" data-act="edit-session" data-id="${s.id}" type="button" aria-label="Edit">${ic('edit')}</button><button class="icon-btn bare" data-act="del-session" data-id="${s.id}" type="button" aria-label="Delete">${ic('trash')}</button></div>` : ''}
@@ -638,11 +766,13 @@ function renderTimer() {
   <div class="grid g-split">
     <div class="card black timer-card">
       <div class="row between"><span class="status ${S.sw.running ? 'on' : ''}"><span class="dot"></span>${S.sw.running ? 'Running' : el > 0 ? 'Paused' : 'Ready'}</span><span class="card-sub kbd-hint"><span class="kbd">Space</span> start / pause</span></div>
-      <div class="timer-display" data-live="sw">${fmtHMS(el)}</div>
-      <div class="timer-ctl">
-        <button class="round-ctl primary ${S.sw.running ? 'on' : ''}" data-act="sw-toggle" type="button" aria-label="${S.sw.running ? 'Pause' : 'Start'}">${icf(S.sw.running ? 'pause' : 'play')}</button>
-        <button class="round-ctl" data-act="sw-stop" type="button" aria-label="Stop and save" title="Stop & save" ${el > 0 ? '' : 'disabled'}>${ic('stop')}</button>
-        <button class="round-ctl" data-act="sw-discard" type="button" aria-label="Discard" title="Discard" ${el > 0 ? '' : 'disabled'}>${ic('x')}</button>
+      ${dial('today', `<strong data-live="sw">${fmtHMS(el)}</strong><small>today <span data-live="today-big">${fmtHM(todayLive())}</span> of ${S.settings.dailyGoal}h</small>`)}
+      <div class="ctl-row">
+        <div class="row" style="gap:10px">
+          <button class="sq-ctl white big" data-act="sw-toggle" type="button" aria-label="${S.sw.running ? 'Pause' : 'Start'}">${icf(S.sw.running ? 'pause' : 'play')}</button>
+          <button class="sq-ctl big" data-act="sw-stop" type="button" aria-label="Stop and save" title="Stop and save" ${el > 0 ? '' : 'disabled'}>${icf('stop')}</button>
+        </div>
+        <button class="sq-ctl big" data-act="sw-discard" type="button" aria-label="Discard" title="Discard" ${el > 0 ? '' : 'disabled'}>${ic('x')}</button>
       </div>
       <div class="timer-setup">
         ${subjectFields('sw', S.sw.subjectId, S.sw.subId)}
@@ -651,11 +781,11 @@ function renderTimer() {
     </div>
     <div class="stack">
       <div class="card">
-        <div class="card-head"><span class="card-title">Today</span><span class="card-sub">goal ${S.settings.dailyGoal}h</span></div>
-        <div class="row" style="gap:24px;flex-wrap:nowrap">${ring(todayLive() / goal, 96, 7, fmtHM(todayLive()))}<div style="flex:1">${srcLegend(tt)}</div></div>
+        <div class="card-head"><span class="w-title">Today</span><span class="card-sub">goal ${S.settings.dailyGoal}h</span></div>
+        <div class="row" style="gap:24px;flex-wrap:nowrap">${ring(todayLive() / goal, 96, 8, fmtHM(todayLive()))}<div style="flex:1">${srcLegend(tt)}</div></div>
       </div>
       <div class="card">
-        <div class="card-head"><span class="card-title">Sessions today</span></div>
+        <div class="card-head"><span class="w-title">Sessions today</span></div>
         ${todays.length ? `<div class="list">${todays.map(s => sessionRow(s, true)).join('')}</div>` : `<div class="empty">No sessions yet. Press play, study, then stop to save.</div>`}
       </div>
     </div>
@@ -666,28 +796,25 @@ function renderTimer() {
 function renderPomo() {
   const p = S.pomo, set = S.settings;
   const rem = pomoRemaining(), dur = pomoPhaseDur();
-  const R = 150, C = 2 * Math.PI * R;
   const n = pomoCountToday();
   const dots = Math.max(set.every, Math.ceil((n + 1) / set.every) * set.every);
   $('#tab-pomo').innerHTML = `${timerSeg()}
   <div class="grid g-split">
     <div class="card black pomo-wrap">
-      <div class="chips" role="tablist">${['focus', 'short', 'long'].map(ph => `<button type="button" class="chip ${p.phase === ph ? 'active' : ''}" data-act="pomo-phase" data-phase="${ph}">${phaseName(ph)}</button>`).join('')}</div>
-      <div class="pomo-ring">
-        <svg viewBox="0 0 320 320"><circle class="track" cx="160" cy="160" r="${R}" fill="none" stroke-width="6"/>
-          <circle class="prog" id="pomoProg" cx="160" cy="160" r="${R}" fill="none" stroke-width="6" stroke-linecap="round" stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - (dur - rem) / dur)}" data-c="${C}"/></svg>
-        <div class="center"><div class="t" data-live="pomo">${fmtMS(rem)}</div><small>${p.running ? (p.phase === 'focus' ? 'focusing' : 'on a break') : rem < dur ? 'paused' : dur / 60 + ' min'}</small></div>
+      <div class="segmented" role="tablist">${['focus', 'short', 'long'].map(ph => `<button type="button" role="tab" aria-selected="${p.phase === ph}" class="${p.phase === ph ? 'active' : ''}" data-act="pomo-phase" data-phase="${ph}">${phaseName(ph)}</button>`).join('')}</div>
+      ${dial('pomo', `<strong data-live="pomo">${fmtMS(rem)}</strong><small>${p.running ? (p.phase === 'focus' ? 'focusing' : 'on a break') : rem < dur ? 'paused' : dur / 60 + ' min'}</small>`)}
+      <div class="ctl-row">
+        <div class="row" style="gap:10px">
+          <button class="sq-ctl white big" data-act="pomo-toggle" type="button" aria-label="${p.running ? 'Pause' : 'Start'}">${icf(p.running ? 'pause' : 'play')}</button>
+          <button class="sq-ctl big" data-act="pomo-skip" type="button" aria-label="Skip to next" title="Skip to next">${ic('skip')}</button>
+        </div>
+        <div class="pomo-dots" title="${n} pomodoros today">${Array.from({ length: dots }, (_, i) => `<i class="${i < n ? 'on' : ''}"></i>`).join('')}</div>
+        <button class="sq-ctl big" data-act="pomo-reset" type="button" aria-label="Reset" title="Reset">${ic('reset')}</button>
       </div>
-      <div class="row" style="gap:14px">
-        <button class="round-ctl" data-act="pomo-reset" type="button" aria-label="Reset" title="Reset">${ic('reset')}</button>
-        <button class="round-ctl primary ${p.running ? 'on' : ''}" data-act="pomo-toggle" type="button" aria-label="${p.running ? 'Pause' : 'Start'}">${icf(p.running ? 'pause' : 'play')}</button>
-        <button class="round-ctl" data-act="pomo-skip" type="button" aria-label="Skip" title="Skip to next">${ic('skip')}</button>
-      </div>
-      <div class="pomo-dots" title="${n} pomodoros today">${Array.from({ length: dots }, (_, i) => `<i class="${i < n ? 'on' : ''}"></i>`).join('')}</div>
     </div>
     <div class="stack">
       <div class="card">
-        <div class="card-head"><span class="card-title">Focus on</span></div>
+        <div class="card-head"><span class="w-title">Focus on</span></div>
         <div class="form-grid">
           ${subjectFields('pomo', p.subjectId, p.subId)}
           <label class="field full"><span>Topic</span><input data-bind="pomo.topic" value="${esc(p.topic)}" placeholder="e.g. Organic chemistry — alkenes" autocomplete="off"></label>
@@ -695,7 +822,7 @@ function renderPomo() {
         </div>
       </div>
       <div class="card">
-        <div class="card-head"><span class="card-title">Lengths (minutes)</span><button class="btn ghost sm" data-act="pomo-defaults" type="button">25 / 5</button></div>
+        <div class="card-head"><span class="w-title">Lengths (minutes)</span><button class="btn ghost sm" data-act="pomo-defaults" type="button">25 / 5</button></div>
         <div class="len-grid">
           ${[['focus', 'Focus'], ['short', 'Short'], ['long', 'Long'], ['every', 'Long after']].map(([k, l]) => `<label class="field"><span>${l}</span><input type="number" min="1" max="${k === 'every' ? 12 : 180}" value="${set[k]}" data-setting-num="${k}"></label>`).join('')}
         </div>
@@ -1298,8 +1425,10 @@ function tick() {
   $$('[data-live="sw"]').forEach(el => { el.textContent = sw; });
   $$('[data-live="pomo"]').forEach(el => { el.textContent = pr; });
   $$('[data-live="today-big"]').forEach(el => { el.textContent = live; });
-  const prog = $('#pomoProg');
-  if (prog) { const C = +prog.dataset.c, dur = pomoPhaseDur(); prog.style.strokeDashoffset = C * (1 - (dur - pomoRemaining()) / dur); }
+  const tl = todayLive();
+  $$('[data-live="today-long"]').forEach(el => { el.textContent = fmtLong(tl); });
+  $$('[data-live="today-hm"]').forEach(el => { el.textContent = fmtClock(tl); });
+  updateDials();
   document.title = S.sw.running ? `${sw} Study timer` : S.pomo.running ? `${pr} ${phaseName(S.pomo.phase)}` : 'StudyLab';
   if (now.getMinutes() !== lastMinute) {
     lastMinute = now.getMinutes();
