@@ -65,7 +65,7 @@ svg.i { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor;
 .bg span { display: none; }
 
 /* ---------- layout ---------- */
-.app { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 20px; max-width: 1400px; margin: 0 auto; padding: 24px; }
+.app { display: grid; grid-template-columns: 236px minmax(0, 1fr); gap: 20px; min-height: 100vh; padding: 24px; }
 .sidebar {
   position: sticky; top: 24px; height: calc(100vh - 48px); min-height: 520px;
   background: var(--card); border-radius: 26px; padding: 26px 14px 18px;
@@ -92,7 +92,7 @@ svg.i { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor;
 .side-widget .sw-time { font-size: 24px; font-weight: 600; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
 .side-foot { display: none; }
 
-.main { background: var(--panel); border: 1px solid var(--line); border-radius: 30px; padding: 30px 32px 40px; min-width: 0; }
+.main { background: var(--panel); border: 1px solid var(--line); border-radius: 30px; padding: 30px 32px 40px; min-width: 0; min-height: calc(100vh - 48px); }
 .topbar { display: flex; align-items: flex-end; justify-content: space-between; gap: 18px; margin-bottom: 28px; flex-wrap: wrap; }
 .title-wrap h1 { font-size: 28px; font-weight: 600; letter-spacing: -0.03em; }
 .title-wrap p { color: var(--ink-3); margin-top: 2px; }
